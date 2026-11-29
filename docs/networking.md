@@ -126,7 +126,9 @@ sudo virsh net-autostart default
 
 Use DHCP with NAT: libvirt then hands out the addresses. A static address also
 works, but you must keep it inside the NAT subnet and away from the DHCP range
-and any reservations.
+and any reservations. To toggle a NAT VM between dynamic DHCP and a fixed IP
+(libvirt DHCP reservation) without editing YAML or guest files, use the
+optional [`kvm-vm-nat-ip`](nat-ip.md) companion tool.
 
 ### Exposing ports from a NAT VM
 

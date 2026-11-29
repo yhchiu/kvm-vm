@@ -36,7 +36,13 @@
     ```
   - 原因：libvirt 10.4+ 原生 `nftables` 後端會建立獨立的 `table ip libvirt_network` 並在 `guest_input` 拒絕新進連線，官方 `iptables` hook 無法繞過它。在現代發行版上，改回 `iptables` 後端實際走的是 `iptables-nft`（底層同樣是核心 `nf_tables`），資料面效能幾乎沒有差異。
 - **VM 必須有固定 IP**（不接受動態 DHCP）：
-  - 建議用 libvirt DHCP 靜態保留（不需改 guest 設定）：
+  - 建議用選用工具 [`kvm-vm-nat-ip`](nat-ip.zh-TW.md) 管理 libvirt DHCP 靜態保留（不需改 Guest 或 YAML，且支援 `--from-lease` 原地零斷線鎖定）：
+    ```bash
+    sudo kvm-vm-nat-ip pin web01 --from-lease
+    # 或指定固定 IP：
+    sudo kvm-vm-nat-ip pin web01 --ip 192.168.122.50
+    ```
+  - 也可直接使用 `virsh net-update` 手動新增：
     ```bash
     sudo virsh net-update default add ip-dhcp-host \
       "<host mac='52:54:00:aa:bb:01' name='web01' ip='192.168.122.50'/>" \

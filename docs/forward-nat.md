@@ -50,7 +50,15 @@ is a better fit for your host.
     same kernel `nf_tables` engine, so data-plane performance is effectively
     identical.
 - **A fixed guest IP** (dynamic DHCP without reservation is rejected):
-  - Recommended: add a libvirt DHCP host reservation (no guest changes needed):
+  - Recommended: use the optional [`kvm-vm-nat-ip`](nat-ip.md) companion tool
+    to manage libvirt DHCP host reservations without editing guest files or
+    YAML (`--from-lease` locks a running VM's current IP with zero disruption):
+    ```bash
+    sudo kvm-vm-nat-ip pin web01 --from-lease
+    # Or assign an explicit IP:
+    sudo kvm-vm-nat-ip pin web01 --ip 192.168.122.50
+    ```
+  - Or add the reservation manually with `virsh net-update`:
     ```bash
     sudo virsh net-update default add ip-dhcp-host \
       "<host mac='52:54:00:aa:bb:01' name='web01' ip='192.168.122.50'/>" \

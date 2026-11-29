@@ -84,7 +84,7 @@ sudo virsh net-start default
 sudo virsh net-autostart default
 ```
 
-NAT 建議使用 DHCP，由 libvirt 分配位址。靜態位址也可以，但必須自行確保位址在 NAT 子網路內，且不與 DHCP 範圍及保留位址衝突。
+NAT 建議使用 DHCP，由 libvirt 分配位址。靜態位址也可以，但必須自行確保位址在 NAT 子網路內，且不與 DHCP 範圍及保留位址衝突。若想在「動態 DHCP」與「固定 IP（libvirt DHCP 保留）」之間快速切換而不改 YAML 或 Guest 設定，可使用選用工具 [`kvm-vm-nat-ip`](nat-ip.zh-TW.md)。
 
 ### 讓 NAT VM 的連接埠對外服務
 
