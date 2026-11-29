@@ -50,7 +50,7 @@ RHEL 9 以上使用 libvirt 的模組化 daemon（`virtqemud` 等），安裝套
 sudo ./install.sh
 ```
 
-會安裝 `/usr/local/sbin/kvm-vm`、輔助工具 `kvm-vm-bridge` 與 `kvm-vm-check`、內建 VM 範本並建立所需目錄。重新執行即可升級。安裝程式使用 POSIX `sh`，不需要 Bash，也可以執行 `sudo sh ./install.sh`。其他安裝設定腳本仍可能需要 Bash。
+會安裝 `/usr/local/sbin/kvm-vm`、輔助工具 `kvm-vm-bridge`、`kvm-vm-check` 與 `kvm-vm-forward`、內建 VM 範本並建立所需目錄。重新執行即可升級。安裝程式使用 POSIX `sh`，不需要 Bash，也可以執行 `sudo sh ./install.sh`。其他安裝設定腳本仍可能需要 Bash。
 
 **3. 確認已有 SSH 金鑰。** 範例使用 `~/.ssh/id_ed25519.pub`，若不存在，請用 `ssh-keygen -t ed25519` 建立。
 
@@ -149,6 +149,7 @@ Prometheus metrics endpoint、systemd、PromQL 與安全設定請見 [Prometheus
 | 分散 Guest 維護作業並選擇性降低資源優先權 | [Guest 維護排程](docs/maintenance.zh-TW.md) |
 | 在橋接、NAT、Macvtap 之間做選擇 | [網路設定](docs/networking.zh-TW.md) |
 | 建立橋接模式需要的宿主機 bridge | [宿主機 bridge 設定](docs/bridge-host.zh-TW.md) |
+| 讓 NAT VM 的連接埠透過 libvirt hook 對外轉送 | [NAT VM 連接埠轉送（kvm-vm-forward）](docs/forward-nat.zh-TW.md) |
 | 巡檢宿主機並診斷 VM 至 SSD 的 TRIM 傳遞 | [宿主機巡檢與 TRIM 診斷（kvm-vm-check）](docs/kvm-vm-check.zh-TW.md) |
 | 查詢指令的作用 | [指令參考](docs/commands.zh-TW.md) |
 | 整合 Prometheus 監控 | [Prometheus 指標輸出](docs/prometheus.zh-TW.md) |
@@ -194,8 +195,9 @@ kvm-vm 管理的是單一宿主機上的 VM。它不會：
 - 加入第二張網卡、設定 VLAN tag，或管理資料磁碟（你可以自行掛載資料磁碟，kvm-vm 不會動它們）；
 - 準備 Windows guest；
 - 讓既有 VM 跟著修改後的定義檔變更（不做 drift correction）；
-- 建立或修改宿主機 bridge、libvirt 網路或實體網卡。選用的
-  [kvm-vm-bridge](docs/bridge-host.zh-TW.md) 可以在你執行它時建立一座 bridge。
+- 建立或修改宿主機 bridge、防火牆規則、libvirt 網路／hook 或實體網卡。選用的
+  [kvm-vm-bridge](docs/bridge-host.zh-TW.md) 可以在你執行它時建立一座 bridge，選用的
+  [kvm-vm-forward](docs/forward-nat.zh-TW.md) 可以透過 libvirt hook 管理 NAT 連接埠轉送。
 
 ## 開發
 

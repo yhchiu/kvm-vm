@@ -9,6 +9,7 @@ the same host can use different modes.
 - [Bridge mode](#bridge-mode)
   - [Bridged guests and the host firewall](#bridged-guests-and-the-host-firewall)
 - [NAT mode](#nat-mode)
+  - [Exposing ports from a NAT VM](#exposing-ports-from-a-nat-vm)
 - [Macvtap mode](#macvtap-mode)
 - [IP addresses](#ip-addresses)
 - [Find a VM's address](#find-a-vms-address)
@@ -126,6 +127,49 @@ sudo virsh net-autostart default
 Use DHCP with NAT: libvirt then hands out the addresses. A static address also
 works, but you must keep it inside the NAT subnet and away from the DHCP range
 and any reservations.
+
+### Exposing ports from a NAT VM
+
+When the LAN or provider can give the VM its own address, prefer
+[Bridge mode](#bridge-mode) or [Macvtap mode](#macvtap-mode). When the host has
+a single external IP or you intentionally want to expose only selected ports
+from a NAT VM, common approaches include the following. For all host-forwarding
+approaches, **fix the VM's internal IP first** (static IP or a libvirt DHCP
+host reservation) so a lease change never redirects traffic to another guest:
+
+| Approach | Protocols | Preserves client IP | Modifies host DNAT / FORWARD | Best fit |
+|---|---|---|---|---|
+| Host reverse proxy (Nginx / Caddy / HAProxy) | HTTP(S) / TCP / UDP | HTTP headers; L4 needs PROXY protocol | No (Host → `virbr0`) | Sharing TCP 80/443 across multiple web VMs and central TLS; unaffected by libvirt firewall backends |
+| `systemd-socket-proxyd` | TCP only | No | No (Host → `virbr0`) | Lightweight TCP forwarding with no extra packages |
+| libvirt `<forward mode='open'/>` + `/etc/nftables.conf` | TCP / UDP | Yes | Yes (owned cleanly by host nftables) | Cleanest pure-nftables kernel forwarding (`kvm-vm` `mode: nat` requires `mode='nat'`, so attach VMs to an `open` network's `virbrX` using `mode: bridge`) |
+| Optional [`kvm-vm-forward`](forward-nat.md) (`iptables` + libvirt hooks) | TCP / UDP (ports, ranges, allow/deny) | Yes | Yes (managed chains + drop-in hooks) | Keeping libvirt's `default` NAT network while managing kernel-level port forwarding declaratively |
+| Tunnel / overlay (Cloudflare Tunnel, Tailscale, WireGuard) | Tool-dependent | Tool-dependent | No | No inbound host ports required, or host sits behind CGNAT |
+
+#### Libvirt 10.4+ `nftables` backend caveat
+
+Starting in libvirt 10.4.0, libvirt introduced a native `nftables` firewall
+backend (configured via `firewall_backend` in `/etc/libvirt/network.conf`).
+When active, libvirt creates an independent `table ip libvirt_network` whose
+`guest_input` chain rejects new inbound packets destined for `virbr0`. Because
+Netfilter requires every base chain attached to the same hook to accept a
+packet, traditional `iptables -I FORWARD` rules (and even
+`firewall-cmd --add-forward-port`) are still rejected by `libvirt_network`.
+
+Check which backend is active (while a NAT network is active):
+
+```bash
+sudo nft list table ip libvirt_network   # output means nftables backend
+sudo iptables -S LIBVIRT_FWI             # output means iptables backend
+```
+
+To use [`kvm-vm-forward`](forward-nat.md) or libvirt's documented `iptables`
+hook procedure, set `firewall_backend = "iptables"` in
+`/etc/libvirt/network.conf` and restart `libvirtd` / `virtnetworkd` and the
+NAT network. On Debian 13 and RHEL/AlmaLinux 9, `iptables` runs through
+`iptables-nft` on the same kernel `nf_tables` engine, so packet-forwarding
+performance is virtually identical. See
+[NAT VM port forwarding (kvm-vm-forward)](forward-nat.md) for usage, checks,
+and drawbacks.
 
 ## Macvtap mode
 

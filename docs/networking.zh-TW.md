@@ -8,6 +8,7 @@
 - [橋接模式](#橋接模式)
   - [橋接訪客與宿主機防火牆](#橋接訪客與宿主機防火牆)
 - [NAT 模式](#nat-模式)
+  - [讓 NAT VM 的連接埠對外服務](#讓-nat-vm-的連接埠對外服務)
 - [Macvtap 模式](#macvtap-模式)
 - [IP 位址](#ip-位址)
 - [查詢 VM 位址](#查詢-vm-位址)
@@ -84,6 +85,31 @@ sudo virsh net-autostart default
 ```
 
 NAT 建議使用 DHCP，由 libvirt 分配位址。靜態位址也可以，但必須自行確保位址在 NAT 子網路內，且不與 DHCP 範圍及保留位址衝突。
+
+### 讓 NAT VM 的連接埠對外服務
+
+若環境允許讓 VM 直接取得 LAN 或公網位址，優先使用[橋接模式](#橋接模式)或[Macvtap 模式](#macvtap-模式)。當宿主機只有單一對外 IP，或刻意只想透過 NAT 開放少數連接埠時，常見做法如下（前置條件皆為**先固定 VM 內部 IP**——使用靜態位址或 libvirt DHCP 保留，避免動態租約更換導致流量導錯 VM）：
+
+| 方法 | 支援協定 | 保留真實來源 IP | 需更動宿主機 DNAT / FORWARD | 適用情境 |
+|---|---|---|---|---|
+| 宿主機反向代理（Nginx / Caddy / HAProxy） | HTTP(S)／TCP／UDP | HTTP 用 header；L4 需 PROXY protocol | 否（走 Host → `virbr0`） | 多台 Web VM 共用 80/443、集中管理 TLS，最不受 libvirt 防火牆影響 |
+| `systemd-socket-proxyd` | 僅 TCP | 否 | 否（走 Host → `virbr0`） | 零額外套件、輕量 TCP 轉發 |
+| libvirt `<forward mode='open'/>` + `/etc/nftables.conf` | TCP / UDP | 是 | 是（全權由宿主機 nftables 管理） | 維持現代原生 `nftables` 且需純核心層轉送的最穩定方案（注意：`kvm-vm` 的 `mode: nat` 僅接受 `mode='nat'`，接 `open` 網路的 `virbrX` 請改用 `mode: bridge`） |
+| 選用工具 [`kvm-vm-forward`](forward-nat.zh-TW.md)（`iptables` + libvirt hook） | TCP / UDP（含範圍、allow/deny） | 是 | 是（由工具管理受控鏈與 drop-in hook） | 沿用既有 `default` NAT 網路、需要核心層轉送與集中管理規則 |
+| Tunnel / Overlay（Cloudflare Tunnel、Tailscale、WireGuard） | 視工具 | 視工具 | 否 | 免開宿主機入站埠、或宿主機位於 CGNAT 後方 |
+
+#### libvirt 10.4+ `nftables` 後端注意事項
+
+從 libvirt 10.4.0 起，libvirt 導入原生的 `nftables` 防火牆後端（於 `/etc/libvirt/network.conf` 以 `firewall_backend` 控制）。使用原生 `nftables` 時，libvirt 會建立獨立的 `table ip libvirt_network`，其中的 `guest_input` 鏈會拒絕 `virbr0` 上所有非 `established,related` 的新入站封包。因為 Netfilter 會要求封包通過同一 hook 上的**每一條** base chain，此時傳統 libvirt Wiki 上的 `iptables -I FORWARD`（以及 `firewall-cmd --add-forward-port`）仍會被 `table ip libvirt_network` 攔截。
+
+可用以下唯讀指令確認宿主機目前使用哪種後端（需在 NAT 網路為 `active` 時檢查）：
+
+```bash
+sudo nft list table ip libvirt_network   # 有輸出代表使用 nftables 後端
+sudo iptables -S LIBVIRT_FWI             # 有輸出代表使用 iptables 後端
+```
+
+若要使用 [`kvm-vm-forward`](forward-nat.zh-TW.md) 或官方 Wiki 的 `iptables` hook 做法，必須將 `/etc/libvirt/network.conf` 設為 `firewall_backend = "iptables"` 並重啟 `libvirtd`／`virtnetworkd` 與 NAT 網路（在 Debian 13 與 RHEL/AlmaLinux 9 上底層走 `iptables-nft`，與原生 `nftables` 共用同一個核心 `nf_tables` 引擎，對資料面效能幾乎沒有影響）。詳細用法與缺點請見 [NAT VM 連接埠轉送（kvm-vm-forward）](forward-nat.zh-TW.md)。
 
 ## Macvtap 模式
 

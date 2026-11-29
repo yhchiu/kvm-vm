@@ -61,8 +61,8 @@ For older releases, see [Requirements](#requirements).
 sudo ./install.sh
 ```
 
-This installs `/usr/local/sbin/kvm-vm`, the companion tools `kvm-vm-bridge` and
-`kvm-vm-check`, built-in VM templates and their directories. Run it again
+This installs `/usr/local/sbin/kvm-vm`, the companion tools `kvm-vm-bridge`,
+`kvm-vm-check` and `kvm-vm-forward`, built-in VM templates and their directories. Run it again
 to upgrade. The installer uses POSIX `sh` (no Bash required);
 `sudo sh ./install.sh` also works. The other setup scripts may still require Bash.
 
@@ -172,6 +172,7 @@ For running managed VMs, use `sudo kvm-vm maintenance apply web01 --profile bala
 | Stagger and optionally deprioritize guest maintenance jobs | [Guest maintenance](docs/maintenance.md) |
 | Choose between bridge, NAT and Macvtap | [Networking](docs/networking.md) |
 | Create the host bridge that bridge mode needs | [Host bridge setup](docs/bridge-host.md) |
+| Forward host ports to a NAT VM via libvirt hooks | [NAT VM port forwarding (kvm-vm-forward)](docs/forward-nat.md) |
 | Audit the host and diagnose VM-to-SSD TRIM | [Host audit and TRIM diagnostics (kvm-vm-check)](docs/kvm-vm-check.md) |
 | Look up what a command does | [Command reference](docs/commands.md) |
 | Configure Prometheus metrics | [Prometheus exporter](docs/prometheus.md) |
@@ -232,9 +233,11 @@ kvm-vm manages VMs on one host. It does not:
   attach data disks yourself, and kvm-vm leaves them alone);
 - prepare Windows guests;
 - change an existing VM to match an edited definition (no drift correction);
-- create or change host bridges, libvirt networks or physical NICs. The
-  optional [kvm-vm-bridge](docs/bridge-host.md) tool can create one bridge
-  when you run it.
+- create or change host bridges, firewall rules, libvirt networks/hooks or
+  physical NICs. The optional [kvm-vm-bridge](docs/bridge-host.md) tool can
+  create one bridge when you run it, and the optional
+  [kvm-vm-forward](docs/forward-nat.md) tool can manage NAT port forwarding
+  through libvirt hooks.
 
 ## Development
 
