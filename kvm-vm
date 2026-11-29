@@ -728,12 +728,21 @@ def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False) -> Dic
         if not address or not gateway:
             raise KVMError("Static IPv4 requires network.ipv4.address and gateway")
         try:
-            ipaddress.ip_interface(address)
-            ipaddress.ip_address(gateway)
-            for dns in ipv4.get("dns", []):
-                ipaddress.ip_address(dns)
+            iface = ipaddress.ip_interface(address)
+            gw = ipaddress.ip_address(gateway)
+            dns_addrs = [ipaddress.ip_address(dns) for dns in ipv4.get("dns", [])]
         except ValueError as exc:
             raise KVMError(f"Invalid IPv4 configuration: {exc}") from exc
+        if iface.version != 4 or gw.version != 4 or any(d.version != 4 for d in dns_addrs):
+            raise KVMError("Invalid IPv4 configuration: addresses must be IPv4")
+        if iface.ip.is_loopback or iface.ip.is_unspecified or iface.ip.is_multicast:
+            raise KVMError(f"Invalid static IPv4 address: {iface.ip}")
+        if iface.ip == gw:
+            raise KVMError(f"Static IPv4 address ({iface.ip}) cannot equal its gateway")
+        if iface.network.prefixlen < 31 and iface.ip in {iface.network.network_address, iface.network.broadcast_address}:
+            raise KVMError(
+                f"Static IPv4 address ({iface.ip}) cannot be the network or broadcast address of {iface.network}"
+            )
 
     user = ci.get("user", "admin")
     if not re.match(r"^[a-z_][a-z0-9_-]*[$]?$", user):
@@ -1134,6 +1143,272 @@ def validate_network_attachment(net: Dict[str, Any]) -> None:
         validate_macvtap_parent(net["parent"])
     else:
         raise KVMError(f"Unsupported network mode: {net['mode']}")
+
+
+def network_attachment_key(net: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """Return canonical (mode, target) tuple for matching VMs on the same local attachment."""
+    if not isinstance(net, dict):
+        return None
+    mode = str(net.get("mode", "bridge")).lower()
+    if mode == "bridge":
+        bridge = net.get("bridge") or DEFAULT_BRIDGE
+        return ("bridge", str(bridge))
+    if mode == "macvtap":
+        parent = net.get("parent")
+        return ("macvtap", str(parent)) if parent else None
+    if mode == "nat":
+        lnet = net.get("libvirt_network") or "default"
+        return ("nat", str(lnet))
+    return None
+
+
+def describe_network_attachment(attach: Optional[Tuple[str, str]]) -> str:
+    if not attach:
+        return "unknown network"
+    mode, target = attach
+    if mode == "bridge":
+        return f"bridge '{target}'"
+    if mode == "macvtap":
+        return f"Macvtap parent '{target}'"
+    if mode == "nat":
+        return f"NAT network '{target}'"
+    return f"{mode} '{target}'"
+
+
+def configured_static_ips(net: Dict[str, Any]) -> List[ipaddress._BaseAddress]:
+    """Extract configured static IPv4/IPv6 host addresses from a network mapping."""
+    result: List[ipaddress._BaseAddress] = []
+    if not isinstance(net, dict):
+        return result
+    for key in ("ipv4", "ipv6"):
+        section = net.get(key)
+        if not isinstance(section, dict) or str(section.get("method", "")).lower() != "static":
+            continue
+        raw_addr = section.get("address")
+        if not raw_addr:
+            continue
+        try:
+            ip_obj = ipaddress.ip_interface(str(raw_addr)).ip
+        except ValueError:
+            continue
+        if ip_obj not in result:
+            result.append(ip_obj)
+    return result
+
+
+def local_host_interface_ips() -> Dict[ipaddress._BaseAddress, str]:
+    """Return {ip_address: ifname} for non-loopback/non-link-local host interfaces."""
+    ips: Dict[ipaddress._BaseAddress, str] = {}
+    if not shutil.which("ip"):
+        return ips
+    try:
+        proc = run(["ip", "-j", "addr", "show"], check=False, capture=True, timeout=5.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return ips
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return ips
+    try:
+        entries = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return ips
+    if not isinstance(entries, list):
+        return ips
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        ifname = str(entry.get("ifname", ""))
+        for ai in entry.get("addr_info", []):
+            if not isinstance(ai, dict) or not ai.get("local"):
+                continue
+            try:
+                addr = ipaddress.ip_address(str(ai["local"]))
+            except ValueError:
+                continue
+            if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+                continue
+            ips.setdefault(addr, ifname)
+    return ips
+
+
+def domain_network_attachments(name: str) -> set[Tuple[str, str]]:
+    """Return {(mode, target), ...} network attachments parsed from a domain's XML."""
+    attachments: set[Tuple[str, str]] = set()
+    try:
+        p = run(["virsh", "-c", LIBVIRT_URI, "dumpxml", name], check=False, capture=True, timeout=5.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return attachments
+    if p.returncode != 0 or not p.stdout.strip():
+        return attachments
+    try:
+        root = ET.fromstring(p.stdout)
+    except ET.ParseError:
+        return attachments
+    for iface in root.findall("./devices/interface"):
+        itype = iface.attrib.get("type", "").lower()
+        src = iface.find("source")
+        if src is None:
+            continue
+        if itype == "bridge" and src.attrib.get("bridge"):
+            attachments.add(("bridge", src.attrib["bridge"]))
+        elif itype == "direct" and src.attrib.get("dev"):
+            attachments.add(("macvtap", src.attrib["dev"]))
+        elif itype == "network" and src.attrib.get("network"):
+            attachments.add(("nat", src.attrib["network"]))
+    return attachments
+
+
+def nat_dhcp_reserved_ips(network_name: str) -> List[Tuple[ipaddress._BaseAddress, str, str]]:
+    """Return [(ip, owner_label, mac_lower), ...] from a libvirt NAT network's DHCP hosts."""
+    reserved: List[Tuple[ipaddress._BaseAddress, str, str]] = []
+    try:
+        p = run(["virsh", "-c", LIBVIRT_URI, "net-dumpxml", network_name], check=False, capture=True, timeout=5.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return reserved
+    if p.returncode != 0 or not p.stdout.strip():
+        return reserved
+    try:
+        root = ET.fromstring(p.stdout)
+    except ET.ParseError:
+        return reserved
+    for host in root.findall("./ip/dhcp/host"):
+        raw_ip = host.attrib.get("ip")
+        if not raw_ip:
+            continue
+        try:
+            addr = ipaddress.ip_address(raw_ip.strip())
+        except ValueError:
+            continue
+        mac = host.attrib.get("mac", "").strip().lower()
+        owner = host.attrib.get("name", "").strip() or mac or "unknown"
+        reserved.append((addr, owner, mac))
+    return reserved
+
+
+def check_local_ip_conflicts(
+    cfg: Dict[str, Any],
+    *,
+    no_start: bool = False,
+    allow_conflict: bool = False,
+    skip_vm: Optional[str] = None,
+) -> List[str]:
+    """Check for duplicate static IPs on this host (host interfaces, DEF_DIR, NAT DHCP, running VMs).
+
+    Returns list of detected conflicts (only when allow_conflict=True with --no-start / vm.start: false).
+    """
+    will_start = (not no_start) and bool(cfg["vm"].get("start", True))
+    if allow_conflict and will_start:
+        raise KVMError(
+            "--allow-ip-conflict requires --no-start (or vm.start: false) so the VM does not "
+            "boot immediately with a duplicate IP"
+        )
+
+    net = cfg["network"]
+    target_ips = configured_static_ips(net)
+    if not target_ips:
+        return []
+
+    target_set = set(target_ips)
+    target_attach = network_attachment_key(net)
+    attach_desc = describe_network_attachment(target_attach)
+    self_names = {cfg["vm"]["name"]}
+    if skip_vm:
+        self_names.add(skip_vm)
+
+    conflicts: List[str] = []
+    reported_vm_ips: set[Tuple[str, str]] = set()
+
+    # 1. Host's own network interfaces
+    for addr, ifname in local_host_interface_ips().items():
+        if addr in target_set:
+            conflicts.append(f"Static IP {addr} conflicts with KVM host interface '{ifname}'")
+
+    # 2. Existing libvirt domains (single query) + managed definitions in DEF_DIR
+    try:
+        all_proc = run(["virsh", "-c", LIBVIRT_URI, "list", "--all", "--name"], check=False, capture=True, timeout=5.0)
+        existing_domains = {x.strip() for x in all_proc.stdout.splitlines() if x.strip()} if all_proc.returncode == 0 else set()
+    except (OSError, subprocess.TimeoutExpired):
+        existing_domains = set()
+
+    if DEF_DIR.is_dir():
+        for path in sorted(DEF_DIR.glob("*.yaml")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                other_cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError):
+                continue
+            if not isinstance(other_cfg, dict):
+                continue
+            other_vm = other_cfg.get("vm")
+            other_name = str(other_vm.get("name")) if isinstance(other_vm, dict) and other_vm.get("name") else path.stem
+            if other_name in self_names:
+                continue
+            # Ignore stale leftover definitions whose libvirt domain was deleted.
+            if other_name not in existing_domains:
+                continue
+            other_net = other_cfg.get("network")
+            if not isinstance(other_net, dict):
+                continue
+            if target_attach and network_attachment_key(other_net) != target_attach:
+                continue
+            for other_ip in configured_static_ips(other_net):
+                if other_ip in target_set:
+                    reported_vm_ips.add((other_name, str(other_ip)))
+                    conflicts.append(
+                        f"Static IP {other_ip} conflicts with existing VM '{other_name}' "
+                        f"(definition {path} on {attach_desc})"
+                    )
+
+    # 3. Libvirt NAT DHCP reservations when targeting a NAT network
+    if net.get("mode") == "nat" and net.get("libvirt_network"):
+        own_mac = str(net.get("mac", "")).lower()
+        for res_ip, owner, res_mac in nat_dhcp_reserved_ips(str(net["libvirt_network"])):
+            if res_ip not in target_set:
+                continue
+            if owner in self_names or (own_mac and own_mac != "auto" and res_mac == own_mac):
+                continue
+            conflicts.append(
+                f"Static IP {res_ip} conflicts with libvirt DHCP reservation for '{owner}' "
+                f"on NAT network '{net['libvirt_network']}'"
+            )
+
+    # 4. Live running VMs attached to the same network (catches unmanaged VMs and runtime IP changes)
+    try:
+        run_proc = run(["virsh", "-c", LIBVIRT_URI, "list", "--state-running", "--name"], check=False, capture=True, timeout=5.0)
+        running_domains = [x.strip() for x in run_proc.stdout.splitlines() if x.strip()] if run_proc.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired):
+        running_domains = []
+    for other_name in running_domains:
+        if other_name in self_names:
+            continue
+        other_attachments = domain_network_attachments(other_name)
+        if target_attach and other_attachments and target_attach not in other_attachments:
+            continue
+        if target_attach and not other_attachments:
+            continue
+        for raw_ip in get_ips(other_name, timeout=3.0):
+            try:
+                live_ip = ipaddress.ip_address(raw_ip)
+            except ValueError:
+                continue
+            if live_ip in target_set and (other_name, str(live_ip)) not in reported_vm_ips:
+                reported_vm_ips.add((other_name, str(live_ip)))
+                conflicts.append(
+                    f"Static IP {live_ip} is currently in use by running VM '{other_name}' on {attach_desc}"
+                )
+
+    if conflicts:
+        if allow_conflict:
+            for item in conflicts:
+                log.warning("Allowing IP conflict (--allow-ip-conflict with --no-start): %s", item)
+            return conflicts
+        detail = "\n  - ".join(conflicts)
+        raise KVMError(
+            f"Static IP conflict detected on this host:\n  - {detail}\n"
+            "Choose another IP, or if pre-staging a replacement VM, re-run with "
+            "--no-start --allow-ip-conflict."
+        )
+    return []
 
 
 def sha256_file(path: Path) -> str:
@@ -2129,6 +2404,11 @@ def cmd_create(args: argparse.Namespace) -> int:
     destination = vars(args).get("console_password_file")
     deliver_console_credential(cfg, destination, preview=True)
     validate_network_attachment(cfg["network"])
+    check_local_ip_conflicts(
+        cfg,
+        no_start=bool(args.no_start),
+        allow_conflict=(getattr(args, "allow_ip_conflict", False) is True),
+    )
     if cfg["network"]["mac"] == "auto":
         cfg["network"]["mac"] = generate_mac(exclude=existing_macs())
     # Measure a base image that is already on disk. Do not download one just
@@ -2214,6 +2494,11 @@ def cmd_clone(args: argparse.Namespace) -> int:
         raise KVMError(f"Clone target already exists: {name}")
     check_create_state(name, VM_DIR / f"{name}.qcow2")
     validate_network_attachment(cfg["network"])
+    check_local_ip_conflicts(
+        cfg,
+        no_start=bool(args.no_start),
+        allow_conflict=(getattr(args, "allow_ip_conflict", False) is True),
+    )
     if cfg["network"]["mac"] == "auto":
         cfg["network"]["mac"] = generate_mac(exclude=existing_macs())
     resolve_ssh_keys(cfg["cloud_init"]["ssh_authorized_keys"], p.parent)
@@ -2535,6 +2820,12 @@ def cmd_reinstall(args: argparse.Namespace) -> int:
         raise KVMError(f"Definition VM name '{cfg['vm']['name']}' does not match target VM '{name}'")
 
     validate_network_attachment(cfg["network"])
+    check_local_ip_conflicts(
+        cfg,
+        no_start=bool(args.no_start),
+        allow_conflict=(getattr(args, "allow_ip_conflict", False) is True),
+        skip_vm=name,
+    )
 
     source_dir = def_path.parent
     if state and state.get("definition_source"):
@@ -2671,7 +2962,7 @@ IGNORED_GUEST_IFACE_RE = re.compile(
 )
 
 
-def get_ips(name: str, *, include_cidr: bool = False) -> List[str]:
+def get_ips(name: str, *, include_cidr: bool = False, timeout: Optional[float] = None) -> List[str]:
     host_macs = domain_macs(name)
     matched: List[Tuple[ipaddress._BaseAddress, str]] = []
     fallback: List[Tuple[ipaddress._BaseAddress, str]] = []
@@ -2679,7 +2970,12 @@ def get_ips(name: str, *, include_cidr: bool = False) -> List[str]:
     seen_fallback: set[str] = set()
 
     for src in ("agent", "lease", "arp"):
-        p = run(["virsh", "-c", LIBVIRT_URI, "domifaddr", name, "--source", src, "--full"], check=False, capture=True)
+        try:
+            p = run(["virsh", "-c", LIBVIRT_URI, "domifaddr", name, "--source", src, "--full"],
+                    check=False, capture=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            log.debug("Timed out querying %s addresses for %s", src, name)
+            continue
         if p.returncode != 0:
             continue
         cur_iface = "-"
@@ -4682,6 +4978,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_definition_arguments(q)
     q.add_argument("--refresh-image", action="store_true", help="Redownload a URL/distro base image")
     q.add_argument("--no-start", action="store_true", help="Define the VM but do not boot it")
+    q.add_argument("--allow-ip-conflict", action="store_true",
+                   help="Allow a local static IP conflict when pre-staging a replacement VM (requires --no-start or vm.start: false)")
     q.add_argument("--dry-run", action="store_true", help="Run all pre-flight checks but do not create the VM")
     q.add_argument("--yes", action="store_true", help="Skip interactive confirmation (validation still runs)")
     q.set_defaults(func=cmd_create)
@@ -4691,6 +4989,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("source", help="Source libvirt domain name; must be shut off")
     add_definition_arguments(q)
     q.add_argument("--no-start", action="store_true", help="Define the clone but do not boot it")
+    q.add_argument("--allow-ip-conflict", action="store_true",
+                   help="Allow a local static IP conflict when pre-staging a replacement VM (requires --no-start or vm.start: false)")
     q.add_argument("--dry-run", action="store_true", help="Run all pre-flight checks but do not clone the VM")
     q.set_defaults(func=cmd_clone)
 
@@ -4704,6 +5004,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--os-variant", help="libvirt/osinfo OS variant name")
     q.add_argument("--refresh-image", action="store_true", help="Redownload a URL/distro base image")
     q.add_argument("--no-start", action="store_true", help="Define the VM but do not boot it")
+    q.add_argument("--allow-ip-conflict", action="store_true",
+                   help="Allow a local static IP conflict when pre-staging a replacement VM (requires --no-start or vm.start: false)")
     q.add_argument("--force", action="store_true", help="Destroy a running VM before reinstalling")
     q.add_argument("--yes", action="store_true", help="Skip interactive confirmation")
     q.add_argument("--dry-run", action="store_true", help="Run all pre-flight checks but do not reinstall the VM")
