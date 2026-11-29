@@ -152,11 +152,15 @@ copies with the same UUID, MAC, IP or guest identity on connected networks.
 
 Use a distinct target with no access to source disks, original configuration
 directories, source mounts or source-host credentials. The retained recovery set
-must be the only source of VM-specific recovery artifacts. Check name/UUID/MAC
-and every destination path for conflicts; abort rather than overwrite anything.
-Prepare the compatible network and storage first. Saved network XML is an input
-to review, not permission to replace an existing host network. Static addressing
-must remain valid; preserve the seed bytes and instance ID.
+must be the only source of VM-specific recovery artifacts. Check name, UUID,
+MAC, local static IP (against destination host interfaces and existing
+`/etc/kvm-vm/definitions/*.yaml` on the same attachment), and every destination
+path for conflicts; abort rather than overwrite anything (`tests/restore_recovery_point.py`
+automates these destination checks and accepts `--no-start --allow-ip-conflict`
+only when pre-staging a shut-off replacement). Prepare the compatible network
+and storage first. Saved network XML is an input to review, not permission to
+replace an existing host network. Static addressing must remain valid; preserve
+the seed bytes and instance ID.
 
 ```bash
 set -euo pipefail

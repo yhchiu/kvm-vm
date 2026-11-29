@@ -255,6 +255,31 @@ Your LAN must still meet the requirements above.
 IPv6 is `disabled` by default. See the [field reference](configuration.md#network)
 for the other options.
 
+### Local duplicate static IP checks
+
+When `kvm-vm create`, `clone` or `reinstall` (including `--dry-run`) runs with
+a static address (`method: static`), kvm-vm checks for **local-host** IP
+conflicts before proceeding (`validate` remains offline and checks only format,
+`address != gateway`, and non-network/broadcast addresses):
+
+- **Checked locally**:
+  1. Non-loopback addresses assigned to KVM host interfaces (`ip -j addr show`);
+  2. Static addresses in `/etc/kvm-vm/definitions/*.yaml` for existing libvirt
+     domains attached to the same network (`bridge`, Macvtap `parent`, or NAT
+     network)—covering **shut-off VMs**, `clone` source VMs, and QGA-less
+     Macvtap VMs;
+  3. Libvirt NAT `<dhcp><host>` reservations when `mode: nat`;
+  4. Live addresses of running VMs on the same network attachment
+     (`virsh domifaddr` with a short timeout), catching unmanaged domains.
+- **Not checked**: kvm-vm does not send active LAN ARP/ICMP probes and cannot
+  detect addresses used by other physical machines or other KVM hosts on the
+  LAN; keep cross-host IP allocation in your IPAM.
+- **Pre-staging a replacement VM**: to build a replacement with the same static
+  IP before shutting down or removing the old VM, pass
+  `--no-start --allow-ip-conflict` (or `vm.start: false` with
+  `--allow-ip-conflict`). Conflicts are logged as warnings and the new VM stays
+  shut off; `--allow-ip-conflict` is refused if the VM would start immediately.
+
 ## Find a VM's address
 
 ```bash

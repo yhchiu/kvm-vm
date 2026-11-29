@@ -6,7 +6,7 @@ English | [繁體中文](commands.zh-TW.md)
 kvm-vm template list
 kvm-vm template show <NAME>
 kvm-vm validate (<vm.yaml> | @NAME | --template NAME) [--clone]
-kvm-vm create (<vm.yaml> | @NAME | --template NAME) [--console-password-file <path>] [--refresh-image] [--no-start] [--dry-run] [--yes]
+kvm-vm create (<vm.yaml> | @NAME | --template NAME) [--console-password-file <path>] [--refresh-image] [--no-start] [--allow-ip-conflict] [--dry-run] [--yes]
 kvm-vm list [--managed] [--ips]
 kvm-vm status <vm>
 kvm-vm identity [--json]
@@ -19,8 +19,8 @@ kvm-vm maintenance status <vm>
 kvm-vm maintenance apply <vm> [--profile none|balanced | --policy <policy.yaml>] [--dry-run] [--yes]
 kvm-vm maintenance remove <vm> [--dry-run] [--yes]
 kvm-vm reinstall <vm> [--os <alias|url|path> | --image-url <url> | --image-path <path>] [--os-variant <variant>]
-                      [--console-password-file <path>] [--refresh-image] [--no-start] [--dry-run] [--yes] [--force]
-kvm-vm clone <source-vm> (<target.yaml> | @NAME | --template NAME) [--console-password-file <path>] [--no-start] [--dry-run]
+                      [--console-password-file <path>] [--refresh-image] [--no-start] [--allow-ip-conflict] [--dry-run] [--yes] [--force]
+kvm-vm clone <source-vm> (<target.yaml> | @NAME | --template NAME) [--console-password-file <path>] [--no-start] [--allow-ip-conflict] [--dry-run]
 kvm-vm delete <vm> [--yes] [--force] [--keep-storage]
 kvm-vm snapshot create <vm> [--no-quiesce] [--dry-run]
 kvm-vm snapshot status <vm>
@@ -50,6 +50,7 @@ Options shared by several commands:
 | `--dry-run` | `maintenance apply`, `maintenance remove` | Preview the policy and schedule without contacting the guest. |
 | `--dry-run` | `create`, `clone`, `reinstall`, `snapshot create` | Run the checks and stop before changing anything: nothing is downloaded, no disk is changed and no VM is defined. `create`, `clone` and `reinstall` also print the effective definition. When the base image is already on disk, `create` and `reinstall` also reject a `disk_gib` smaller than that image. `clone` rejects a `disk_gib` smaller than the source disk. Dry-run does not download an image in order to measure it. |
 | `--no-start` | `create`, `clone`, `reinstall`, `snapshot rollback` | Leave the VM shut off afterwards, for example to inspect `virsh dumpxml` first. |
+| `--allow-ip-conflict` | `create`, `clone`, `reinstall` | Downgrade local static IP conflicts to warnings when pre-staging a replacement VM; **requires `--no-start`** (or `vm.start: false`). See [Local duplicate static IP checks](networking.md#local-duplicate-static-ip-checks). |
 | `--yes` | `create`, `reset-password`, `maintenance apply`, `maintenance remove`, `reinstall`, `delete`, `snapshot delete`, `snapshot rollback` | Skip the confirmation prompt. Required for changes when there is no terminal, such as in scripts. |
 | `--force` | `reinstall`, `delete`, `snapshot rollback` | Power off a running VM first (`virsh destroy`). Without it, a running VM is refused. |
 | `--console-password-file` | `create`, `clone`, `reinstall` | Where to write a new console password. Required when the definition has `console_password: true`, and an error otherwise. See [Access and security](access.md#console-password-login). |

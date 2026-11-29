@@ -6,7 +6,7 @@
 kvm-vm template list
 kvm-vm template show <NAME>
 kvm-vm validate (<vm.yaml> | @NAME | --template NAME) [--clone]
-kvm-vm create (<vm.yaml> | @NAME | --template NAME) [--console-password-file <path>] [--refresh-image] [--no-start] [--dry-run] [--yes]
+kvm-vm create (<vm.yaml> | @NAME | --template NAME) [--console-password-file <path>] [--refresh-image] [--no-start] [--allow-ip-conflict] [--dry-run] [--yes]
 kvm-vm list [--managed] [--ips]
 kvm-vm status <vm>
 kvm-vm identity [--json]
@@ -19,8 +19,8 @@ kvm-vm maintenance status <vm>
 kvm-vm maintenance apply <vm> [--profile none|balanced | --policy <policy.yaml>] [--dry-run] [--yes]
 kvm-vm maintenance remove <vm> [--dry-run] [--yes]
 kvm-vm reinstall <vm> [--os <alias|url|path> | --image-url <url> | --image-path <path>] [--os-variant <variant>]
-                      [--console-password-file <path>] [--refresh-image] [--no-start] [--dry-run] [--yes] [--force]
-kvm-vm clone <source-vm> (<target.yaml> | @NAME | --template NAME) [--console-password-file <path>] [--no-start] [--dry-run]
+                      [--console-password-file <path>] [--refresh-image] [--no-start] [--allow-ip-conflict] [--dry-run] [--yes] [--force]
+kvm-vm clone <source-vm> (<target.yaml> | @NAME | --template NAME) [--console-password-file <path>] [--no-start] [--allow-ip-conflict] [--dry-run]
 kvm-vm delete <vm> [--yes] [--force] [--keep-storage]
 kvm-vm snapshot create <vm> [--no-quiesce] [--dry-run]
 kvm-vm snapshot status <vm>
@@ -48,6 +48,7 @@ kvm-vm backup check <backup-dir> [--until <checkpoint>]
 | `--dry-run` | `maintenance apply`、`maintenance remove` | 預覽政策及排程，不連線 Guest。 |
 | `--dry-run` | `create`、`clone`、`reinstall`、`snapshot create` | 執行檢查後停止，不做任何變更：不下載、不改磁碟、不定義 VM。`create`、`clone`、`reinstall` 另會輸出生效定義檔。基底映像檔已經在磁碟上時，`create` 與 `reinstall` 也會拒絕小於該映像檔虛擬大小的 `disk_gib`。`clone` 會拒絕小於來源磁碟的 `disk_gib`。dry-run 不會為了量測大小而下載映像檔。 |
 | `--no-start` | `create`、`clone`、`reinstall`、`snapshot rollback` | 完成後讓 VM 保持關機，例如想先檢查 `virsh dumpxml`。 |
+| `--allow-ip-conflict` | `create`、`clone`、`reinstall` | 預建替換機時允許本機靜態 IP 衝突並改為警告；**必須搭配 `--no-start`**（或定義檔設 `vm.start: false`），詳見[本機固定 IP 重複檢查](networking.zh-TW.md#本機固定-ip-重複檢查)。 |
 | `--yes` | `create`、`reset-password`、`maintenance apply`、`maintenance remove`、`reinstall`、`delete`、`snapshot delete`、`snapshot rollback` | 略過確認提示。沒有終端機時（例如腳本中）必須使用。 |
 | `--force` | `reinstall`、`delete`、`snapshot rollback` | 先強制關閉執行中的 VM（`virsh destroy`）。未指定時，執行中的 VM 會被拒絕。 |
 | `--console-password-file` | `create`、`clone`、`reinstall` | 新 Console 密碼的寫入位置。定義檔設定 `console_password: true` 時必填，否則指定會報錯。詳見[存取與安全](access.zh-TW.md#console-密碼登入)。 |

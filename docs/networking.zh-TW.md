@@ -167,6 +167,18 @@ LAN 必須允許宿主機的交換器連接埠出現額外的 MAC 位址，並�
 
 IPv6 預設為 `disabled`，其他選項請見[欄位參考](configuration.zh-TW.md#network)。
 
+### 本機固定 IP 重複檢查
+
+使用靜態 IP（`method: static`）執行 `kvm-vm create`、`clone` 或 `reinstall`（含 `--dry-run`）時，kvm-vm 會先執行**本機層級**的重複 IP 預檢（`validate` 保持離線，僅檢查語法、不可等於 gateway、不可為網段／廣播位址）：
+
+- **檢查範圍**：
+  1. KVM 宿主機自身的非 loopback 介面位址（`ip -j addr show`）；
+  2. `/etc/kvm-vm/definitions/*.yaml` 中仍存在於 libvirt、且接在同一網路附掛點（相同 `bridge`、Macvtap `parent` 或 NAT 網路）的受管 VM 靜態 IP（含**關機中的 VM**、`clone` 來源 VM 與無 QGA 的 Macvtap VM）；
+  3. NAT 模式下的 libvirt DHCP 靜態保留（`<dhcp><host>`）；
+  4. 同一網路附掛點上執行中 VM 的即時位址（`virsh domifaddr`，設短逾時以防 QGA 無回應卡住），可補抓非 `kvm-vm` 建立的 VM。
+- **不檢查的範圍**：不主動往 LAN 發送 ARP／ICMP 探測，無法偵測同 LAN 上其他實體機、路由器或另一台 KVM 宿主機上的 VM（跨主機仍須由管理員／IPAM 維護）。
+- **預建替換機的逃生參數**：若刻意要在原 VM 尚未移除前，先用相同靜態 IP 預建替換機，必須**同時**指定 `--no-start --allow-ip-conflict`（或定義檔為 `vm.start: false` 搭配 `--allow-ip-conflict`）。衝突會降級為警告並讓新 VM 保持關機；若未加上 `--no-start`（新 VM 會立即開機），`--allow-ip-conflict` 會被拒絕。
+
 ## 查詢 VM 位址
 
 ```bash
