@@ -1,0 +1,2763 @@
+#!/usr/bin/env python3
+"""kvm-vm-forward: optional NAT VM port-forwarding tool using libvirt hooks.
+
+Manages per-VM IPv4 port forwarding rules stored under /etc/kvm-vm/forwards/
+and generates libvirt native drop-in hooks:
+  - /etc/libvirt/hooks/qemu.d/kvm-vm-forward
+  - /etc/libvirt/hooks/network.d/kvm-vm-forward
+
+Follows libvirt's documented iptables + QEMU hook approach and requires
+libvirt's network firewall_backend to be "iptables" (not "nftables").
+Never starts, stops, or reboots VMs automatically.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+try:
+    import yaml
+except ImportError:
+    print("ERROR: PyYAML is required (apt install python3-yaml / dnf install python3-pyyaml)", file=sys.stderr)
+    sys.exit(2)
+
+VERSION = "1.0.0"
+SCHEMA_VERSION = 1
+
+TOP_NAT_CHAIN = "KVM_VM_FWD_NAT"
+TOP_FLT_CHAIN = "KVM_VM_FWD_FLT"
+VM_NAT_PREFIX = "KVMF_N_"
+VM_FLT_PREFIX = "KVMF_F_"
+MANAGED_HEADER = "# Managed by kvm-vm-forward"
+MIN_LIBVIRT_VERSION = (6, 5, 0)
+
+VM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+IFACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+NET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,63}$")
+
+
+class ForwardError(RuntimeError):
+    """Expected validation, preflight, or operational failure."""
+
+
+# ---------------------------------------------------------------------------
+# Paths and environment configuration
+# ---------------------------------------------------------------------------
+
+def forward_dir() -> Path:
+    return Path(os.environ.get("KVM_VM_FORWARD_DIR", "/etc/kvm-vm/forwards"))
+
+
+def def_dir() -> Path:
+    return Path(os.environ.get("KVM_VM_DEF_DIR", "/etc/kvm-vm/definitions"))
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("KVM_VM_STATE_DIR", "/var/lib/kvm-vm/state"))
+
+
+def hook_root() -> Path:
+    return Path(os.environ.get("KVM_VM_FORWARD_HOOK_DIR", "/etc/libvirt/hooks"))
+
+
+def qemu_hook_path() -> Path:
+    return hook_root() / "qemu.d" / "kvm-vm-forward"
+
+
+def network_hook_path() -> Path:
+    return hook_root() / "network.d" / "kvm-vm-forward"
+
+
+def legacy_qemu_hook_path() -> Path:
+    return hook_root() / "qemu"
+
+
+def network_conf_path() -> Path:
+    return Path(os.environ.get("KVM_VM_FORWARD_NETWORK_CONF", "/etc/libvirt/network.conf"))
+
+
+def proc_ip_forward_path() -> Path:
+    return Path(os.environ.get("KVM_VM_FORWARD_PROC_IP_FORWARD", "/proc/sys/net/ipv4/ip_forward"))
+
+
+def sys_net_dir() -> Path:
+    return Path(os.environ.get("KVM_VM_FORWARD_SYS_NET", "/sys/class/net"))
+
+
+def libvirt_uri() -> str:
+    return os.environ.get("KVM_VM_LIBVIRT_URI", "qemu:///system")
+
+
+# ---------------------------------------------------------------------------
+# Subprocess and filesystem helpers
+# ---------------------------------------------------------------------------
+
+def run(cmd: Sequence[str], *, check: bool = False, timeout: int = 30) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    proc = subprocess.run(
+        list(cmd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+        timeout=timeout,
+        env=env,
+    )
+    if check and proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise ForwardError(f"Command failed ({' '.join(cmd)}): {detail}")
+    return proc
+
+
+def require_root() -> None:
+    if os.environ.get("KVM_VM_FORWARD_SKIP_ROOT_CHECK") == "1":
+        return
+    if os.geteuid() != 0:
+        raise ForwardError("kvm-vm-forward must run as root for this command (use sudo)")
+
+
+def require_commands(names: Sequence[str]) -> None:
+    missing = [n for n in names if shutil.which(n) is None]
+    if missing:
+        raise ForwardError("Missing required command(s): " + ", ".join(missing))
+
+
+@contextlib.contextmanager
+def forward_lock() -> Iterator[None]:
+    sdir = state_dir()
+    try:
+        sdir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ForwardError(f"Cannot create state directory {sdir}: {exc}") from exc
+    lock_path = sdir / ".forward-lock"
+    try:
+        fh = lock_path.open("a+", encoding="utf-8")
+    except OSError as exc:
+        raise ForwardError(f"Cannot open lock file {lock_path}: {exc}") from exc
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ForwardError(f"Another kvm-vm-forward operation is in progress ({lock_path})") from exc
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def atomic_write_text(path: Path, content: str, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def validate_vm_name(name: str) -> str:
+    if not isinstance(name, str) or not VM_NAME_RE.fullmatch(name):
+        raise ForwardError(
+            f"Invalid VM name '{name}': must start with an alphanumeric character and "
+            "contain only letters, digits, '.', '_' or '-' (max 63 characters)"
+        )
+    return name
+
+
+def validate_iface_name(name: str) -> str:
+    if not isinstance(name, str) or not IFACE_NAME_RE.fullmatch(name):
+        raise ForwardError(f"Invalid interface name '{name}'")
+    return name
+
+
+def vm_hash(vm_name: str) -> str:
+    return hashlib.sha256(vm_name.encode("utf-8")).hexdigest()[:8]
+
+
+def vm_nat_chain(vm_name: str) -> str:
+    return f"{VM_NAT_PREFIX}{vm_hash(vm_name)}"
+
+
+def vm_flt_chain(vm_name: str) -> str:
+    return f"{VM_FLT_PREFIX}{vm_hash(vm_name)}"
+
+
+def vm_config_path(vm_name: str) -> Path:
+    validate_vm_name(vm_name)
+    return forward_dir() / f"{vm_name}.yaml"
+
+
+# ---------------------------------------------------------------------------
+# Port, IP, and rule parsing & validation
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PortRange:
+    start: int
+    end: int
+
+    @property
+    def is_single(self) -> bool:
+        return self.start == self.end
+
+    @property
+    def width(self) -> int:
+        return self.end - self.start + 1
+
+    def overlaps(self, other: "PortRange") -> bool:
+        return max(self.start, other.start) <= min(self.end, other.end)
+
+    def contains(self, port: int) -> bool:
+        return self.start <= port <= self.end
+
+    def to_yaml_str(self) -> str:
+        return str(self.start) if self.is_single else f"{self.start}-{self.end}"
+
+    def to_iptables_dport(self) -> str:
+        return str(self.start) if self.is_single else f"{self.start}:{self.end}"
+
+
+def parse_port_range(raw: Any, *, field_name: str = "port") -> PortRange:
+    if isinstance(raw, bool):
+        raise ForwardError(f"Invalid {field_name}: boolean is not a valid port")
+    if isinstance(raw, int):
+        if not 1 <= raw <= 65535:
+            raise ForwardError(f"Invalid {field_name} '{raw}': must be between 1 and 65535")
+        return PortRange(raw, raw)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ForwardError(f"Invalid {field_name}: must be a port (e.g. 443) or range (e.g. 8000-8010)")
+    text = raw.strip()
+    m = re.fullmatch(r"(\d+)(?:[-:](\d+))?", text)
+    if not m:
+        raise ForwardError(f"Invalid {field_name} '{raw}': expected PORT or START-END")
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) is not None else start
+    if not (1 <= start <= 65535 and 1 <= end <= 65535):
+        raise ForwardError(f"Invalid {field_name} '{raw}': ports must be between 1 and 65535")
+    if start > end:
+        raise ForwardError(f"Invalid {field_name} '{raw}': range start ({start}) exceeds end ({end})")
+    return PortRange(start, end)
+
+
+def validate_port_mapping(host_port: PortRange, guest_port: PortRange) -> None:
+    if host_port.is_single and not guest_port.is_single:
+        raise ForwardError(
+            f"Invalid port mapping {host_port.to_yaml_str()} -> {guest_port.to_yaml_str()}: "
+            "a single host port cannot map to a guest port range"
+        )
+    if not host_port.is_single and not guest_port.is_single and host_port.width != guest_port.width:
+        raise ForwardError(
+            f"Invalid port mapping {host_port.to_yaml_str()} -> {guest_port.to_yaml_str()}: "
+            f"host range width ({host_port.width}) must match guest range width ({guest_port.width}) "
+            "or target a single guest port"
+        )
+
+
+def dnat_destination(guest_ip: str, host_port: PortRange, guest_port: PortRange) -> str:
+    """Compute iptables DNAT --to-destination value for 1:1 or N:1 mapping."""
+    if host_port == guest_port:
+        # Omitting :port preserves original destination port 1:1 on all Linux kernels.
+        return guest_ip
+    if guest_port.is_single:
+        return f"{guest_ip}:{guest_port.start}"
+    # Equal-width shifted range: kernel >= 4.18 baseport syntax (g1-g2/h1).
+    return f"{guest_ip}:{guest_port.start}-{guest_port.end}/{host_port.start}"
+
+
+def parse_ipv4_address(raw: str, *, field_name: str = "IP address") -> ipaddress.IPv4Address:
+    text = str(raw).strip()
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError as exc:
+        raise ForwardError(f"Invalid {field_name} '{raw}': {exc}") from exc
+    if not isinstance(addr, ipaddress.IPv4Address):
+        raise ForwardError(f"Invalid {field_name} '{raw}': IPv6 is not supported (IPv4 NAT only)")
+    return addr
+
+
+def parse_ip_selector(raw: str) -> Tuple[str, List[ipaddress.IPv4Network]]:
+    """Parse an IPv4 address, CIDR, or start-end range into canonical string + CIDRs."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ForwardError("IP allow/deny entries must be non-empty strings")
+    text = raw.strip()
+    if ":" in text:
+        raise ForwardError(f"Invalid IP entry '{raw}': IPv6 is not supported (IPv4 NAT only)")
+    if "-" in text:
+        parts = text.split("-")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            raise ForwardError(f"Invalid IP range '{raw}': expected START_IP-END_IP")
+        start_ip = parse_ipv4_address(parts[0], field_name="IP range start")
+        end_ip = parse_ipv4_address(parts[1], field_name="IP range end")
+        if int(start_ip) > int(end_ip):
+            raise ForwardError(f"Invalid IP range '{raw}': start address exceeds end address")
+        nets = list(ipaddress.summarize_address_range(start_ip, end_ip))
+        canonical = str(start_ip) if start_ip == end_ip else f"{start_ip}-{end_ip}"
+        return canonical, nets
+    if "/" in text:
+        try:
+            net = ipaddress.ip_network(text, strict=True)
+        except ValueError as exc:
+            raise ForwardError(f"Invalid IPv4 CIDR '{raw}': {exc}") from exc
+        if not isinstance(net, ipaddress.IPv4Network):
+            raise ForwardError(f"Invalid CIDR '{raw}': IPv6 is not supported (IPv4 NAT only)")
+        return str(net), [net]
+    addr = parse_ipv4_address(text, field_name="IP address")
+    return str(addr), [ipaddress.IPv4Network(f"{addr}/32")]
+
+
+def parse_ip_selector_list(items: Any, *, field_name: str) -> Tuple[List[str], List[str]]:
+    """Return (canonical_entries, collapsed_cidr_strings)."""
+    if items is None:
+        return [], []
+    if isinstance(items, str):
+        raw_list: List[Any] = [x.strip() for x in re.split(r"[;,\s]+", items) if x.strip()]
+    elif isinstance(items, list):
+        raw_list = []
+        for entry in items:
+            if isinstance(entry, str):
+                raw_list.extend(x.strip() for x in re.split(r"[;,\s]+", entry) if x.strip())
+            else:
+                raw_list.append(entry)
+    else:
+        raise ForwardError(f"'{field_name}' must be a list of IPv4 addresses, CIDRs, or ranges")
+    canonical: List[str] = []
+    seen_canon = set()
+    all_nets: List[ipaddress.IPv4Network] = []
+    for item in raw_list:
+        c, nets = parse_ip_selector(item)
+        if c not in seen_canon:
+            canonical.append(c)
+            seen_canon.add(c)
+        all_nets.extend(nets)
+    collapsed = [str(n) for n in ipaddress.collapse_addresses(all_nets)]
+    return canonical, collapsed
+
+
+@dataclass
+class ForwardRule:
+    protocol: str
+    host_port: PortRange
+    guest_port: PortRange
+    listen_ip: Optional[str] = None
+    interface: Optional[str] = None
+    allow: List[str] = field(default_factory=list)
+    deny: List[str] = field(default_factory=list)
+    comment: str = ""
+
+    def allow_cidrs(self) -> List[str]:
+        _, cidrs = parse_ip_selector_list(self.allow, field_name="allow")
+        return cidrs
+
+    def deny_cidrs(self) -> List[str]:
+        _, cidrs = parse_ip_selector_list(self.deny, field_name="deny")
+        return cidrs
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "protocol": self.protocol,
+            "host_port": self.host_port.to_yaml_str(),
+            "guest_port": self.guest_port.to_yaml_str(),
+        }
+        if self.listen_ip:
+            out["listen_ip"] = self.listen_ip
+        if self.interface:
+            out["interface"] = self.interface
+        if self.allow:
+            out["allow"] = list(self.allow)
+        if self.deny:
+            out["deny"] = list(self.deny)
+        if self.comment:
+            out["comment"] = self.comment
+        return out
+
+
+@dataclass
+class VMForwardConfig:
+    vm: str
+    enabled: bool
+    network: str
+    bridge: str
+    guest_ip: str
+    rules: List[ForwardRule]
+    listen_ip: Optional[str] = None
+    interface: Optional[str] = None
+    default_allow: List[str] = field(default_factory=list)
+    default_deny: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "version": SCHEMA_VERSION,
+            "vm": self.vm,
+            "enabled": self.enabled,
+            "network": self.network,
+            "bridge": self.bridge,
+            "guest_ip": self.guest_ip,
+        }
+        if self.listen_ip:
+            out["listen_ip"] = self.listen_ip
+        if self.interface:
+            out["interface"] = self.interface
+        if self.default_allow:
+            out["default_allow"] = list(self.default_allow)
+        if self.default_deny:
+            out["default_deny"] = list(self.default_deny)
+        out["rules"] = [r.to_dict() for r in self.rules]
+        return out
+
+
+def validate_comment(text: Any) -> str:
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        raise ForwardError("Rule comment must be a string")
+    if any(ch in text for ch in ("\n", "\r", "\x00")):
+        raise ForwardError("Rule comment must not contain newlines or control characters")
+    if len(text) > 120:
+        raise ForwardError("Rule comment must be at most 120 characters")
+    return text.strip()
+
+
+def normalize_rule_dict(
+    raw: Dict[str, Any],
+    *,
+    default_listen_ip: Optional[str] = None,
+    default_interface: Optional[str] = None,
+    default_allow: Sequence[str] = (),
+    default_deny: Sequence[str] = (),
+) -> List[ForwardRule]:
+    if not isinstance(raw, dict):
+        raise ForwardError("Each rule must be a mapping")
+    allowed_keys = {
+        "protocol", "host_port", "guest_port", "listen_ip",
+        "interface", "allow", "deny", "access", "comment",
+    }
+    unknown = set(raw) - allowed_keys
+    if unknown:
+        raise ForwardError("Unknown rule field(s): " + ", ".join(sorted(unknown)))
+
+    proto_raw = str(raw.get("protocol", "")).strip().lower()
+    if proto_raw not in {"tcp", "udp", "both"}:
+        raise ForwardError(f"Invalid rule protocol '{proto_raw}': must be tcp, udp, or both")
+    protos = ["tcp", "udp"] if proto_raw == "both" else [proto_raw]
+
+    if "host_port" not in raw:
+        raise ForwardError("Rule is missing required field 'host_port'")
+    host_port = parse_port_range(raw["host_port"], field_name="host_port")
+    guest_port_raw = raw.get("guest_port")
+    guest_port = host_port if guest_port_raw is None else parse_port_range(guest_port_raw, field_name="guest_port")
+    validate_port_mapping(host_port, guest_port)
+
+    listen_ip_raw = raw.get("listen_ip", default_listen_ip)
+    listen_ip = str(parse_ipv4_address(listen_ip_raw, field_name="listen_ip")) if listen_ip_raw else None
+
+    iface_raw = raw.get("interface", default_interface)
+    interface = validate_iface_name(iface_raw.strip()) if isinstance(iface_raw, str) and iface_raw.strip() else None
+    if iface_raw is not None and not isinstance(iface_raw, str):
+        raise ForwardError("Rule 'interface' must be a string")
+
+    access = raw.get("access")
+    if access is not None and str(access).strip().lower() != "all":
+        raise ForwardError(f"Invalid rule access '{access}': only 'all' is supported")
+    has_allow = raw.get("allow") is not None
+    has_deny = raw.get("deny") is not None
+    allow_list, _ = parse_ip_selector_list(raw.get("allow"), field_name="allow")
+    deny_list, _ = parse_ip_selector_list(raw.get("deny"), field_name="deny")
+    if allow_list and deny_list:
+        raise ForwardError("A rule cannot set both 'allow' and 'deny'")
+    if access is not None and (allow_list or deny_list):
+        raise ForwardError("A rule cannot combine 'access: all' with 'allow' or 'deny'")
+
+    if access is None and not has_allow and not has_deny:
+        allow_list = list(default_allow)
+        deny_list = list(default_deny)
+
+    comment = validate_comment(raw.get("comment", ""))
+    return [
+        ForwardRule(
+            protocol=p,
+            host_port=host_port,
+            guest_port=guest_port,
+            listen_ip=listen_ip,
+            interface=interface,
+            allow=list(allow_list),
+            deny=list(deny_list),
+            comment=comment,
+        )
+        for p in protos
+    ]
+
+
+def parse_cli_rule_spec(
+    spec: str,
+    *,
+    default_listen_ip: Optional[str] = None,
+    default_interface: Optional[str] = None,
+    default_allow: Sequence[str] = (),
+    default_deny: Sequence[str] = (),
+) -> List[ForwardRule]:
+    """Parse CLI --rule spec: PROTO:HOST_PORT[:GUEST_PORT][,k=v,...]."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ForwardError("Rule specification must not be empty")
+    parts = [p.strip() for p in spec.split(",")]
+    head = parts[0]
+    head_fields = head.split(":")
+    if len(head_fields) not in {2, 3}:
+        raise ForwardError(
+            f"Invalid --rule '{spec}': expected PROTO:HOST_PORT[:GUEST_PORT][,key=value,...] "
+            "(for example tcp:8080:80 or tcp:8000-8010,allow=203.0.113.10)"
+        )
+    raw: Dict[str, Any] = {
+        "protocol": head_fields[0],
+        "host_port": head_fields[1],
+    }
+    if len(head_fields) == 3 and head_fields[2] != "":
+        raw["guest_port"] = head_fields[2]
+
+    for opt in parts[1:]:
+        if not opt:
+            continue
+        if "=" not in opt:
+            raise ForwardError(f"Invalid option '{opt}' in --rule '{spec}': expected key=value")
+        key, val = opt.split("=", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if key in {"allow", "deny"}:
+            entries = [x.strip() for x in val.split(";") if x.strip()]
+            raw.setdefault(key, []).extend(entries)
+        elif key in {"listen_ip", "listen-ip"}:
+            raw["listen_ip"] = val
+        elif key in {"interface", "iface"}:
+            raw["interface"] = val
+        elif key in {"access", "comment"}:
+            raw[key] = val
+        else:
+            raise ForwardError(f"Unknown option '{key}' in --rule '{spec}'")
+
+    return normalize_rule_dict(
+        raw,
+        default_listen_ip=default_listen_ip,
+        default_interface=default_interface,
+        default_allow=default_allow,
+        default_deny=default_deny,
+    )
+
+
+def load_vm_config_file(path: Path) -> VMForwardConfig:
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ForwardError(f"Could not read forward config {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ForwardError(f"Invalid forward config {path}: top-level YAML must be a mapping")
+    version = raw.get("version", SCHEMA_VERSION)
+    if version != SCHEMA_VERSION:
+        raise ForwardError(f"Unsupported forward config version '{version}' in {path}")
+    vm = validate_vm_name(str(raw.get("vm", "")))
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ForwardError(f"Field 'enabled' in {path} must be true or false")
+    network = str(raw.get("network", "")).strip()
+    if not network or not NET_NAME_RE.fullmatch(network):
+        raise ForwardError(f"Invalid 'network' in {path}")
+    bridge = validate_iface_name(str(raw.get("bridge", "")).strip())
+    guest_ip = str(parse_ipv4_address(str(raw.get("guest_ip", "")), field_name="guest_ip"))
+
+    listen_ip = str(parse_ipv4_address(raw["listen_ip"], field_name="listen_ip")) if raw.get("listen_ip") else None
+    interface = validate_iface_name(raw["interface"]) if raw.get("interface") else None
+    default_allow, _ = parse_ip_selector_list(raw.get("default_allow"), field_name="default_allow")
+    default_deny, _ = parse_ip_selector_list(raw.get("default_deny"), field_name="default_deny")
+    if default_allow and default_deny:
+        raise ForwardError(f"Config {path} cannot set both 'default_allow' and 'default_deny'")
+
+    raw_rules = raw.get("rules")
+    if not isinstance(raw_rules, list) or not raw_rules:
+        raise ForwardError(f"Config {path} must contain a non-empty 'rules' list")
+    rules: List[ForwardRule] = []
+    for item in raw_rules:
+        rules.extend(
+            normalize_rule_dict(
+                item,
+                default_listen_ip=listen_ip,
+                default_interface=interface,
+                default_allow=default_allow,
+                default_deny=default_deny,
+            )
+        )
+    return VMForwardConfig(
+        vm=vm,
+        enabled=enabled,
+        network=network,
+        bridge=bridge,
+        guest_ip=guest_ip,
+        rules=rules,
+        listen_ip=listen_ip,
+        interface=interface,
+        default_allow=default_allow,
+        default_deny=default_deny,
+    )
+
+
+def load_all_configs() -> Dict[str, VMForwardConfig]:
+    fdir = forward_dir()
+    configs: Dict[str, VMForwardConfig] = {}
+    if not fdir.exists():
+        return configs
+    for path in sorted(fdir.glob("*.yaml")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        cfg = load_vm_config_file(path)
+        if path.stem != cfg.vm:
+            raise ForwardError(f"Forward config filename {path.name} does not match vm '{cfg.vm}'")
+        configs[cfg.vm] = cfg
+    return configs
+
+
+def save_vm_config(cfg: VMForwardConfig) -> Path:
+    path = vm_config_path(cfg.vm)
+    content = yaml.safe_dump(cfg.to_dict(), sort_keys=False, allow_unicode=False)
+    atomic_write_text(path, content, 0o644)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Host, libvirt, and network inspection
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CheckItem:
+    name: str
+    status: str  # OK | WARN | FAIL | INFO
+    message: str
+
+    def to_dict(self) -> Dict[str, str]:
+        return {"name": self.name, "status": self.status, "message": self.message}
+
+
+@dataclass
+class LibvirtNetworkInfo:
+    name: str
+    active: bool
+    forward_mode: Optional[str]
+    bridge: Optional[str]
+    subnet: Optional[ipaddress.IPv4Network]
+    gateway: Optional[ipaddress.IPv4Address]
+    dhcp_ranges: List[Tuple[ipaddress.IPv4Address, ipaddress.IPv4Address]]
+    dhcp_hosts: Dict[str, ipaddress.IPv4Address]  # mac_lower -> ip
+
+
+@dataclass
+class VMDomainInfo:
+    name: str
+    state: str  # running | shut off | ...
+    nat_interfaces: List[Tuple[str, str]]  # [(network_name, mac_lower), ...]
+
+
+def parse_libvirt_version(text: str) -> Optional[Tuple[int, int, int]]:
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def check_libvirt_version() -> CheckItem:
+    proc = run(["virsh", "--version"])
+    if proc.returncode != 0:
+        return CheckItem("libvirt_version", "FAIL", f"Could not run 'virsh --version': {proc.stderr.strip()}")
+    ver = parse_libvirt_version(proc.stdout.strip())
+    if ver is None:
+        return CheckItem("libvirt_version", "WARN", f"Could not parse virsh version '{proc.stdout.strip()}'")
+    ver_str = ".".join(str(x) for x in ver)
+    if ver < MIN_LIBVIRT_VERSION:
+        min_str = ".".join(str(x) for x in MIN_LIBVIRT_VERSION)
+        return CheckItem(
+            "libvirt_version",
+            "FAIL",
+            f"libvirt {ver_str} is older than {min_str}; native /etc/libvirt/hooks/qemu.d/ drop-ins require >= {min_str}",
+        )
+    return CheckItem("libvirt_version", "OK", f"libvirt {ver_str} supports native hooks/qemu.d/ and network.d/")
+
+
+def check_ip_forward() -> CheckItem:
+    path = proc_ip_forward_path()
+    try:
+        val = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        return CheckItem("ip_forward", "FAIL", f"Could not read {path}: {exc}")
+    if val != "1":
+        return CheckItem(
+            "ip_forward",
+            "FAIL",
+            f"net.ipv4.ip_forward is '{val}' (must be 1). Enable it with: "
+            "sudo sysctl -w net.ipv4.ip_forward=1 (and persist in /etc/sysctl.d/)",
+        )
+    return CheckItem("ip_forward", "OK", "net.ipv4.ip_forward = 1")
+
+
+def parse_network_conf_backend(path: Path) -> Optional[str]:
+    if not path.exists():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    found: Optional[str] = None
+    for line in text.splitlines():
+        clean = line.split("#", 1)[0].strip()
+        if not clean:
+            continue
+        m = re.fullmatch(r'firewall_backend\s*=\s*"?([A-Za-z0-9_-]+)"?', clean)
+        if m:
+            found = m.group(1).lower()
+    return found
+
+
+def live_nft_has_libvirt_network() -> bool:
+    if shutil.which("nft") is None:
+        return False
+    proc = run(["nft", "list", "table", "ip", "libvirt_network"])
+    return proc.returncode == 0
+
+
+def live_iptables_has_chain(table: str, chain: str) -> bool:
+    if shutil.which("iptables") is None:
+        return False
+    proc = run(["iptables", "-w", "-t", table, "-S", chain])
+    return proc.returncode == 0
+
+
+def check_firewall_backend(*, expect_active_nat: bool = True) -> List[CheckItem]:
+    items: List[CheckItem] = []
+    conf = network_conf_path()
+    configured = parse_network_conf_backend(conf)
+
+    if configured == "nftables":
+        items.append(
+            CheckItem(
+                "firewall_backend_conf",
+                "FAIL",
+                f"{conf} sets firewall_backend = \"nftables\". Libvirt's official iptables hook "
+                "port-forwarding method conflicts with table ip libvirt_network (guest_input rejects "
+                "new forwarded connections). Set firewall_backend = \"iptables\", restart "
+                "virtnetworkd/libvirtd and the NAT network, or use a reverse proxy / <forward mode='open'/>.",
+            )
+        )
+    elif configured == "iptables":
+        items.append(CheckItem("firewall_backend_conf", "OK", f"{conf} sets firewall_backend = \"iptables\""))
+    elif configured is not None:
+        items.append(
+            CheckItem(
+                "firewall_backend_conf",
+                "FAIL",
+                f"{conf} sets unsupported firewall_backend = \"{configured}\" (expected \"iptables\")",
+            )
+        )
+    else:
+        items.append(
+            CheckItem(
+                "firewall_backend_conf",
+                "INFO",
+                f"firewall_backend is not explicitly set in {conf} (libvirt auto-selects by distro default)",
+            )
+        )
+
+    if live_nft_has_libvirt_network():
+        items.append(
+            CheckItem(
+                "firewall_backend_live",
+                "FAIL",
+                "Active nftables table 'ip libvirt_network' detected: libvirt is currently using the "
+                "nftables backend. Set firewall_backend = \"iptables\" in /etc/libvirt/network.conf, "
+                "restart virtnetworkd/libvirtd, and restart the NAT network (virsh net-destroy/net-start).",
+            )
+        )
+    elif expect_active_nat:
+        if live_iptables_has_chain("filter", "LIBVIRT_FWI"):
+            items.append(
+                CheckItem(
+                    "firewall_backend_live",
+                    "OK",
+                    "Live iptables chain LIBVIRT_FWI is present (iptables backend active)",
+                )
+            )
+        else:
+            items.append(
+                CheckItem(
+                    "firewall_backend_live",
+                    "FAIL",
+                    "Neither nftables 'ip libvirt_network' nor iptables chain 'LIBVIRT_FWI' was found "
+                    "while checking an active NAT network. Rules may have been flushed or iptables-legacy "
+                    "may be mismatched. Verify firewall_backend = \"iptables\" and restart the NAT network.",
+                )
+            )
+    else:
+        items.append(
+            CheckItem(
+                "firewall_backend_live",
+                "OK",
+                "No nftables 'ip libvirt_network' table detected",
+            )
+        )
+    return items
+
+
+def inspect_libvirt_network(network_name: str) -> LibvirtNetworkInfo:
+    uri = libvirt_uri()
+    info = run(["virsh", "-c", uri, "net-info", network_name])
+    if info.returncode != 0:
+        raise ForwardError(f"Libvirt network '{network_name}' not found: {info.stderr.strip()}")
+    kv: Dict[str, str] = {}
+    for line in info.stdout.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            kv[k.strip().lower()] = v.strip().lower()
+    active = kv.get("active") == "yes"
+
+    xml_proc = run(["virsh", "-c", uri, "net-dumpxml", network_name])
+    if xml_proc.returncode != 0:
+        raise ForwardError(f"Could not read XML for libvirt network '{network_name}': {xml_proc.stderr.strip()}")
+    try:
+        root = ET.fromstring(xml_proc.stdout)
+    except ET.ParseError as exc:
+        raise ForwardError(f"Invalid XML for libvirt network '{network_name}': {exc}") from exc
+
+    fwd = root.find("forward")
+    forward_mode = fwd.attrib.get("mode", "nat").lower() if fwd is not None else None
+    bridge_el = root.find("bridge")
+    bridge = bridge_el.attrib.get("name") if bridge_el is not None else None
+
+    subnet: Optional[ipaddress.IPv4Network] = None
+    gateway: Optional[ipaddress.IPv4Address] = None
+    dhcp_ranges: List[Tuple[ipaddress.IPv4Address, ipaddress.IPv4Address]] = []
+    dhcp_hosts: Dict[str, ipaddress.IPv4Address] = {}
+
+    for ip_el in root.findall("ip"):
+        family = ip_el.attrib.get("family", "ipv4").lower()
+        if family != "ipv4":
+            continue
+        addr_str = ip_el.attrib.get("address")
+        if not addr_str:
+            continue
+        gateway = ipaddress.IPv4Address(addr_str)
+        mask = ip_el.attrib.get("netmask")
+        prefix = ip_el.attrib.get("prefix")
+        if prefix:
+            subnet = ipaddress.IPv4Interface(f"{addr_str}/{prefix}").network
+        elif mask:
+            subnet = ipaddress.IPv4Interface(f"{addr_str}/{mask}").network
+        dhcp = ip_el.find("dhcp")
+        if dhcp is not None:
+            for r_el in dhcp.findall("range"):
+                s = r_el.attrib.get("start")
+                e = r_el.attrib.get("end")
+                if s and e:
+                    dhcp_ranges.append((ipaddress.IPv4Address(s), ipaddress.IPv4Address(e)))
+            for h_el in dhcp.findall("host"):
+                mac = h_el.attrib.get("mac")
+                hip = h_el.attrib.get("ip")
+                if mac and hip:
+                    dhcp_hosts[mac.strip().lower()] = ipaddress.IPv4Address(hip)
+        break
+
+    return LibvirtNetworkInfo(
+        name=network_name,
+        active=active,
+        forward_mode=forward_mode,
+        bridge=bridge,
+        subnet=subnet,
+        gateway=gateway,
+        dhcp_ranges=dhcp_ranges,
+        dhcp_hosts=dhcp_hosts,
+    )
+
+
+def validate_nat_network_info(net: LibvirtNetworkInfo) -> List[CheckItem]:
+    items: List[CheckItem] = []
+    if not net.active:
+        items.append(
+            CheckItem(
+                "nat_network",
+                "FAIL",
+                f"Libvirt network '{net.name}' is not active. Start it with: "
+                f"sudo virsh net-start {net.name} && sudo virsh net-autostart {net.name}",
+            )
+        )
+        return items
+    if net.forward_mode != "nat":
+        mode_desc = net.forward_mode or "isolated"
+        items.append(
+            CheckItem(
+                "nat_network",
+                "FAIL",
+                f"Libvirt network '{net.name}' uses forward mode '{mode_desc}', not 'nat'",
+            )
+        )
+        return items
+    if not net.bridge or not net.subnet or not net.gateway:
+        items.append(
+            CheckItem(
+                "nat_network",
+                "FAIL",
+                f"Libvirt NAT network '{net.name}' is missing IPv4 bridge or subnet configuration",
+            )
+        )
+        return items
+    items.append(
+        CheckItem(
+            "nat_network",
+            "OK",
+            f"Libvirt NAT network '{net.name}' is active on {net.bridge} ({net.subnet})",
+        )
+    )
+    return items
+
+
+def inspect_vm_domain(vm_name: str) -> Optional[VMDomainInfo]:
+    uri = libvirt_uri()
+    state_proc = run(["virsh", "-c", uri, "domstate", vm_name])
+    if state_proc.returncode != 0:
+        return None
+    state = state_proc.stdout.strip().lower()
+    xml_proc = run(["virsh", "-c", uri, "dumpxml", vm_name, "--inactive"])
+    if xml_proc.returncode != 0:
+        xml_proc = run(["virsh", "-c", uri, "dumpxml", vm_name])
+    if xml_proc.returncode != 0:
+        raise ForwardError(f"Could not read domain XML for VM '{vm_name}': {xml_proc.stderr.strip()}")
+    try:
+        root = ET.fromstring(xml_proc.stdout)
+    except ET.ParseError as exc:
+        raise ForwardError(f"Invalid domain XML for VM '{vm_name}': {exc}") from exc
+
+    nat_ifaces: List[Tuple[str, str]] = []
+    devices = root.find("devices")
+    if devices is not None:
+        for iface in devices.findall("interface"):
+            if iface.attrib.get("type") != "network":
+                continue
+            src = iface.find("source")
+            mac_el = iface.find("mac")
+            if src is not None and src.attrib.get("network"):
+                mac = mac_el.attrib.get("address", "").strip().lower() if mac_el is not None else ""
+                nat_ifaces.append((src.attrib["network"], mac))
+    return VMDomainInfo(name=vm_name, state=state, nat_interfaces=nat_ifaces)
+
+
+def load_kvm_vm_definition(vm_name: str) -> Optional[Dict[str, Any]]:
+    path = def_dir() / f"{vm_name}.yaml"
+    if not path.is_file():
+        return None
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, yaml.YAMLError):
+        return None
+
+
+def list_dhcp_leases_by_mac(network_name: str) -> Dict[str, str]:
+    proc = run(["virsh", "-c", libvirt_uri(), "net-dhcp-leases", network_name])
+    if proc.returncode != 0:
+        return {}
+    leases: Dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        m = re.search(r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\s+ipv4\s+(\d+\.\d+\.\d+\.\d+)(?:/\d+)?", line)
+        if m:
+            leases[m.group(1).lower()] = m.group(2)
+    return leases
+
+
+def ip_in_dhcp_ranges(addr: ipaddress.IPv4Address, ranges: Sequence[Tuple[ipaddress.IPv4Address, ipaddress.IPv4Address]]) -> bool:
+    return any(int(start) <= int(addr) <= int(end) for start, end in ranges)
+
+
+def resolve_and_validate_guest_ip(
+    vm_info: VMDomainInfo,
+    net: LibvirtNetworkInfo,
+    vm_mac: str,
+    explicit_guest_ip: Optional[str],
+) -> Tuple[Optional[str], List[CheckItem]]:
+    items: List[CheckItem] = []
+    assert net.subnet is not None and net.gateway is not None
+
+    explicit_addr = parse_ipv4_address(explicit_guest_ip, field_name="guest_ip") if explicit_guest_ip else None
+    reserved_addr = net.dhcp_hosts.get(vm_mac) if vm_mac else None
+
+    kvm_def = load_kvm_vm_definition(vm_info.name)
+    def_method: Optional[str] = None
+    def_static_addr: Optional[ipaddress.IPv4Address] = None
+    if kvm_def and isinstance(kvm_def.get("network"), dict):
+        ipv4_cfg = kvm_def["network"].get("ipv4") or {}
+        if isinstance(ipv4_cfg, dict):
+            def_method = str(ipv4_cfg.get("method", "")).lower() or None
+            if def_method == "static" and ipv4_cfg.get("address"):
+                try:
+                    def_static_addr = ipaddress.IPv4Interface(str(ipv4_cfg["address"])).ip
+                except ValueError:
+                    items.append(
+                        CheckItem("guest_ip", "FAIL", f"Invalid static address in kvm-vm definition: {ipv4_cfg['address']}")
+                    )
+                    return None, items
+
+    resolved: Optional[ipaddress.IPv4Address] = None
+    source_desc = ""
+
+    if reserved_addr is not None:
+        if def_static_addr is not None and def_static_addr != reserved_addr:
+            items.append(
+                CheckItem(
+                    "guest_ip",
+                    "FAIL",
+                    f"IP mismatch: libvirt DHCP reservation for MAC {vm_mac} is {reserved_addr}, "
+                    f"but kvm-vm definition specifies static IP {def_static_addr}",
+                )
+            )
+            return None, items
+        if explicit_addr is not None and explicit_addr != reserved_addr:
+            items.append(
+                CheckItem(
+                    "guest_ip",
+                    "FAIL",
+                    f"--guest-ip {explicit_addr} does not match libvirt DHCP reservation {reserved_addr} for MAC {vm_mac}",
+                )
+            )
+            return None, items
+        resolved = reserved_addr
+        source_desc = f"libvirt DHCP reservation for MAC {vm_mac}"
+    elif def_static_addr is not None:
+        if explicit_addr is not None and explicit_addr != def_static_addr:
+            items.append(
+                CheckItem(
+                    "guest_ip",
+                    "FAIL",
+                    f"--guest-ip {explicit_addr} does not match kvm-vm static IP {def_static_addr}",
+                )
+            )
+            return None, items
+        resolved = def_static_addr
+        source_desc = "kvm-vm static definition"
+    elif def_method == "dhcp":
+        mac_hint = vm_mac or "52:54:00:xx:xx:xx"
+        items.append(
+            CheckItem(
+                "guest_ip",
+                "FAIL",
+                f"VM '{vm_info.name}' uses dynamic DHCP (network.ipv4.method: dhcp) without a libvirt "
+                f"DHCP host reservation for MAC {mac_hint}. Forwarding to a dynamic IP is unsafe because "
+                "leases can change. Add a DHCP reservation first, for example: "
+                f"sudo virsh net-update {net.name} add ip-dhcp-host "
+                f"\"<host mac='{mac_hint}' name='{vm_info.name}' ip='<STATIC_IP>'/>\" --live --config",
+            )
+        )
+        return None, items
+    elif explicit_addr is not None:
+        resolved = explicit_addr
+        source_desc = "explicit --guest-ip (outside DHCP range)"
+    else:
+        mac_hint = vm_mac or "52:54:00:xx:xx:xx"
+        items.append(
+            CheckItem(
+                "guest_ip",
+                "FAIL",
+                f"VM '{vm_info.name}' has no libvirt DHCP reservation for MAC {mac_hint} and no kvm-vm "
+                "static IP definition (treated as dynamic IP). Add a libvirt DHCP host reservation, or "
+                "if the guest OS uses a static IP outside the DHCP pool, pass --guest-ip <IP>.",
+            )
+        )
+        return None, items
+
+    # Validate resolved address lies cleanly within NAT subnet.
+    if resolved not in net.subnet:
+        items.append(
+            CheckItem("guest_ip", "FAIL", f"Guest IP {resolved} is outside NAT subnet {net.subnet}")
+        )
+        return None, items
+    if resolved in {net.gateway, net.subnet.network_address, net.subnet.broadcast_address}:
+        items.append(
+            CheckItem(
+                "guest_ip",
+                "FAIL",
+                f"Guest IP {resolved} cannot be the NAT gateway ({net.gateway}), network, or broadcast address",
+            )
+        )
+        return None, items
+    if reserved_addr is None and ip_in_dhcp_ranges(resolved, net.dhcp_ranges):
+        items.append(
+            CheckItem(
+                "guest_ip",
+                "FAIL",
+                f"Guest IP {resolved} falls inside the dynamic DHCP range of '{net.name}' without a "
+                f"DHCP host reservation for MAC {vm_mac}. Pick an IP outside the DHCP pool or add a reservation.",
+            )
+        )
+        return None, items
+
+    items.append(CheckItem("guest_ip", "OK", f"VM '{vm_info.name}' static guest IP {resolved} ({source_desc})"))
+
+    # Warn (never reboot VM) if a running VM currently holds a different DHCP lease IP.
+    if vm_info.state == "running" and vm_mac:
+        leases = list_dhcp_leases_by_mac(net.name)
+        live_lease = leases.get(vm_mac)
+        if live_lease and live_lease != str(resolved):
+            items.append(
+                CheckItem(
+                    "guest_ip_live",
+                    "WARN",
+                    f"VM '{vm_info.name}' is currently running with DHCP lease {live_lease}, which differs "
+                    f"from configured IP {resolved}. Renew DHCP inside the guest or reboot the VM manually "
+                    "(kvm-vm-forward does not reboot VMs).",
+                )
+            )
+
+    return str(resolved), items
+
+
+def list_host_ipv4_addresses() -> Optional[set]:
+    if shutil.which("ip") is None:
+        return None
+    proc = run(["ip", "-4", "-j", "addr", "show"])
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    addrs = set()
+    for iface in data:
+        for ai in iface.get("addr_info", []):
+            local = ai.get("local")
+            if local:
+                addrs.add(local)
+    return addrs
+
+
+def validate_host_selectors(
+    rules: Sequence[ForwardRule],
+    net: LibvirtNetworkInfo,
+) -> List[CheckItem]:
+    items: List[CheckItem] = []
+    host_ips = list_host_ipv4_addresses()
+    checked_ifaces = set()
+    checked_ips = set()
+
+    for rule in rules:
+        if rule.interface and rule.interface not in checked_ifaces:
+            checked_ifaces.add(rule.interface)
+            if rule.interface == "lo" or rule.interface == net.bridge:
+                items.append(
+                    CheckItem(
+                        "interface",
+                        "FAIL",
+                        f"Ingress interface '{rule.interface}' cannot be loopback or the NAT bridge '{net.bridge}'",
+                    )
+                )
+            elif not (sys_net_dir() / rule.interface).exists():
+                items.append(
+                    CheckItem("interface", "FAIL", f"Host interface '{rule.interface}' does not exist")
+                )
+            else:
+                items.append(CheckItem("interface", "OK", f"Host interface '{rule.interface}' exists"))
+
+        if rule.listen_ip and rule.listen_ip not in checked_ips:
+            checked_ips.add(rule.listen_ip)
+            addr = ipaddress.IPv4Address(rule.listen_ip)
+            if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+                items.append(
+                    CheckItem(
+                        "listen_ip",
+                        "FAIL",
+                        f"listen_ip '{rule.listen_ip}' cannot be loopback, 0.0.0.0, or multicast",
+                    )
+                )
+            elif net.subnet and addr in net.subnet:
+                items.append(
+                    CheckItem(
+                        "listen_ip",
+                        "FAIL",
+                        f"listen_ip '{rule.listen_ip}' cannot be inside NAT subnet {net.subnet}",
+                    )
+                )
+            elif host_ips is not None and rule.listen_ip not in host_ips:
+                items.append(
+                    CheckItem(
+                        "listen_ip",
+                        "WARN",
+                        f"listen_ip '{rule.listen_ip}' is not currently assigned to any host interface",
+                    )
+                )
+            else:
+                items.append(CheckItem("listen_ip", "OK", f"listen_ip '{rule.listen_ip}' is valid"))
+    return items
+
+
+def rules_conflict(a: ForwardRule, b: ForwardRule) -> bool:
+    if a.protocol != b.protocol:
+        return False
+    if not a.host_port.overlaps(b.host_port):
+        return False
+    if a.listen_ip and b.listen_ip and a.listen_ip != b.listen_ip:
+        return False
+    if a.interface and b.interface and a.interface != b.interface:
+        return False
+    return True
+
+
+def check_rule_conflicts(
+    target_cfg: VMForwardConfig,
+    other_configs: Dict[str, VMForwardConfig],
+) -> List[CheckItem]:
+    items: List[CheckItem] = []
+    # Intra-VM conflicts
+    for idx, r1 in enumerate(target_cfg.rules):
+        for r2 in target_cfg.rules[idx + 1:]:
+            if rules_conflict(r1, r2):
+                items.append(
+                    CheckItem(
+                        "port_conflict",
+                        "FAIL",
+                        f"Overlapping rules within VM '{target_cfg.vm}': "
+                        f"{r1.protocol}:{r1.host_port.to_yaml_str()} conflicts with "
+                        f"{r2.protocol}:{r2.host_port.to_yaml_str()}",
+                    )
+                )
+
+    if not target_cfg.enabled:
+        return items
+
+    # Cross-VM guest IP & port conflicts (against enabled VMs)
+    for other_name, other in sorted(other_configs.items()):
+        if other_name == target_cfg.vm:
+            continue
+        if other.network == target_cfg.network and other.guest_ip == target_cfg.guest_ip:
+            items.append(
+                CheckItem(
+                    "guest_ip_conflict",
+                    "FAIL",
+                    f"Guest IP {target_cfg.guest_ip} on network '{target_cfg.network}' is already "
+                    f"configured for VM '{other_name}'",
+                )
+            )
+        if not other.enabled:
+            continue
+        for r1 in target_cfg.rules:
+            for r2 in other.rules:
+                if rules_conflict(r1, r2):
+                    items.append(
+                        CheckItem(
+                            "port_conflict",
+                            "FAIL",
+                            f"Port conflict: {r1.protocol}:{r1.host_port.to_yaml_str()} for VM "
+                            f"'{target_cfg.vm}' overlaps with VM '{other_name}' "
+                            f"({r2.protocol}:{r2.host_port.to_yaml_str()})",
+                        )
+                    )
+    if not any(i.status == "FAIL" for i in items):
+        items.append(CheckItem("port_conflict", "OK", "No intra-VM or cross-VM port conflicts"))
+    return items
+
+
+def parse_ss_local_endpoint(token: str) -> Optional[Tuple[str, int]]:
+    """Parse ss Local Address:Port token into (addr_str, port)."""
+    text = token.strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        m = re.fullmatch(r"\[([^\]]+)\]:(\d+)", text)
+        if not m:
+            return None
+        addr, port = m.group(1), int(m.group(2))
+    else:
+        if ":" not in text:
+            return None
+        addr, port_s = text.rsplit(":", 1)
+        if not port_s.isdigit():
+            return None
+        port = int(port_s)
+    # Strip interface scope suffix (e.g. 0.0.0.0%eth0 or fe80::1%eth0)
+    addr = addr.split("%", 1)[0]
+    if addr.lower().startswith("::ffff:"):
+        addr = addr[7:]
+    return addr, port
+
+
+def list_host_listening_ports() -> Optional[List[Tuple[str, str, int]]]:
+    """Return [(proto, addr, port), ...] from ss, or None if ss unavailable."""
+    if shutil.which("ss") is None:
+        return None
+    listeners: List[Tuple[str, str, int]] = []
+    for proto, flag in (("tcp", "-t"), ("udp", "-u")):
+        proc = run(["ss", "-H", "-l", "-n", flag])
+        if proc.returncode != 0:
+            continue
+        for line in proc.stdout.splitlines():
+            cols = line.split()
+            if len(cols) < 4:
+                continue
+            parsed = parse_ss_local_endpoint(cols[3])
+            if parsed is not None:
+                listeners.append((proto, parsed[0], parsed[1]))
+    return listeners
+
+
+def host_listener_conflicts(
+    listener_addr: str,
+    rule_listen_ip: Optional[str],
+    nat_gateway: Optional[ipaddress.IPv4Address],
+) -> bool:
+    # Ignore loopback-only host sockets.
+    if listener_addr in {"127.0.0.1", "::1"} or listener_addr.startswith("127."):
+        return False
+    # Ignore sockets bound strictly to the NAT gateway (such as libvirt's dnsmasq on virbr0:53).
+    if nat_gateway is not None and listener_addr == str(nat_gateway):
+        return False
+    # Wildcard listener conflicts with any listen_ip.
+    if listener_addr in {"0.0.0.0", "*", "::"}:
+        return True
+    # Specific IPv6-only address does not conflict with IPv4 DNAT.
+    if ":" in listener_addr:
+        return False
+    if rule_listen_ip is None:
+        return True
+    return listener_addr == rule_listen_ip
+
+
+def check_host_port_conflicts(
+    cfg: VMForwardConfig,
+    net: LibvirtNetworkInfo,
+    *,
+    force_host_port: bool = False,
+) -> List[CheckItem]:
+    if not cfg.enabled:
+        return []
+    listeners = list_host_listening_ports()
+    if listeners is None:
+        return [CheckItem("host_ports", "INFO", "'ss' not found; skipped host listening port conflict check")]
+    items: List[CheckItem] = []
+    seen = set()
+    for rule in cfg.rules:
+        for proto, addr, port in listeners:
+            if proto != rule.protocol or not rule.host_port.contains(port):
+                continue
+            if not host_listener_conflicts(addr, rule.listen_ip, net.gateway):
+                continue
+            key = (proto, addr, port, rule.host_port.to_yaml_str())
+            if key in seen:
+                continue
+            seen.add(key)
+            status = "WARN" if force_host_port else "FAIL"
+            ssh_note = " (forwarding port 22 can lock you out of host SSH!)" if proto == "tcp" and port == 22 else ""
+            override_note = "" if force_host_port else " Pass --force-host-port to override."
+            items.append(
+                CheckItem(
+                    "host_ports",
+                    status,
+                    f"Host already listens on {proto} {addr}:{port}, conflicting with host_port "
+                    f"{rule.host_port.to_yaml_str()}{ssh_note}.{override_note}",
+                )
+            )
+    if not items:
+        items.append(CheckItem("host_ports", "OK", "No conflicts with local host listening ports"))
+    return items
+
+
+def check_hook_paths() -> List[CheckItem]:
+    items: List[CheckItem] = []
+    for label, path in (("qemu_hook", qemu_hook_path()), ("network_hook", network_hook_path())):
+        if path.is_symlink():
+            items.append(CheckItem(label, "FAIL", f"Refusing to use symlink hook path: {path}"))
+        elif path.exists():
+            try:
+                head = path.read_text(encoding="utf-8")[:512]
+            except OSError as exc:
+                items.append(CheckItem(label, "FAIL", f"Cannot read existing hook {path}: {exc}"))
+                continue
+            if MANAGED_HEADER not in head:
+                items.append(
+                    CheckItem(
+                        label,
+                        "FAIL",
+                        f"Refusing to overwrite unmanaged hook file {path} (missing '{MANAGED_HEADER}')",
+                    )
+                )
+            else:
+                items.append(CheckItem(label, "OK", f"Managed hook present: {path}"))
+        else:
+            items.append(CheckItem(label, "INFO", f"Hook not yet created: {path}"))
+
+    legacy = legacy_qemu_hook_path()
+    if legacy.exists():
+        items.append(
+            CheckItem(
+                "legacy_qemu_hook",
+                "WARN",
+                f"Existing monolithic hook {legacy} detected. Libvirt runs it before "
+                f"{qemu_hook_path()}; ensure it does not conflict with kvm-vm-forward rules.",
+            )
+        )
+    return items
+
+
+def check_host_firewall_coexistence() -> List[CheckItem]:
+    items: List[CheckItem] = []
+    if shutil.which("systemctl") is None:
+        return items
+    for svc in ("firewalld", "ufw", "nftables"):
+        proc = run(["systemctl", "is-active", "--quiet", svc])
+        if proc.returncode == 0:
+            items.append(
+                CheckItem(
+                    f"service_{svc}",
+                    "WARN",
+                    f"Host service '{svc}' is active. Reloading it may flush or reorder custom "
+                    "iptables chains; run 'sudo kvm-vm-forward rebuild' after host firewall reloads "
+                    "and ensure it allows the forwarded ports.",
+                )
+            )
+    return items
+
+
+# ---------------------------------------------------------------------------
+# iptables rule & libvirt hook generation
+# ---------------------------------------------------------------------------
+
+def build_vm_iptables_rules(cfg: VMForwardConfig) -> Tuple[List[List[str]], List[List[str]]]:
+    """Build exact per-VM iptables args for nat chain and filter chain.
+
+    Each returned item is the argv slice AFTER `iptables -w -t <table> -A <chain>`.
+    """
+    nat_rules: List[List[str]] = []
+    flt_rules: List[List[str]] = []
+    flt_seen = set()
+
+    for rule in cfg.rules:
+        if rule.interface:
+            nat_in = ["-i", rule.interface]
+            flt_in = ["-i", rule.interface]
+        else:
+            nat_in = ["!", "-i", cfg.bridge]
+            flt_in = ["!", "-i", cfg.bridge]
+
+        h_dport = rule.host_port.to_iptables_dport()
+        g_dport = rule.guest_port.to_iptables_dport()
+        target = dnat_destination(cfg.guest_ip, rule.host_port, rule.guest_port)
+
+        if rule.allow:
+            for cidr in rule.allow_cidrs():
+                nat_args = ["-s", cidr]
+                if rule.listen_ip:
+                    nat_args += ["-d", f"{rule.listen_ip}/32"]
+                nat_args += nat_in + ["-p", rule.protocol, "--dport", h_dport]
+                if not rule.listen_ip:
+                    nat_args += ["-m", "addrtype", "--dst-type", "LOCAL"]
+                nat_args += ["-j", "DNAT", "--to-destination", target]
+                nat_rules.append(nat_args)
+
+                flt_args = (
+                    ["-s", cidr, "-d", f"{cfg.guest_ip}/32"] + flt_in
+                    + ["-o", cfg.bridge, "-p", rule.protocol, "--dport", g_dport,
+                       "-m", "conntrack", "--ctstate", "NEW,ESTABLISHED,RELATED",
+                       "--ctstatus", "DNAT", "-j", "ACCEPT"]
+                )
+                t = tuple(flt_args)
+                if t not in flt_seen:
+                    flt_seen.add(t)
+                    flt_rules.append(flt_args)
+        else:
+            if rule.deny:
+                for cidr in rule.deny_cidrs():
+                    deny_args = ["-s", cidr]
+                    if rule.listen_ip:
+                        deny_args += ["-d", f"{rule.listen_ip}/32"]
+                    deny_args += nat_in + ["-p", rule.protocol, "--dport", h_dport]
+                    if not rule.listen_ip:
+                        deny_args += ["-m", "addrtype", "--dst-type", "LOCAL"]
+                    deny_args += ["-j", "RETURN"]
+                    nat_rules.append(deny_args)
+            dnat_args: List[str] = []
+            if rule.listen_ip:
+                dnat_args += ["-d", f"{rule.listen_ip}/32"]
+            dnat_args += nat_in + ["-p", rule.protocol, "--dport", h_dport]
+            if not rule.listen_ip:
+                dnat_args += ["-m", "addrtype", "--dst-type", "LOCAL"]
+            dnat_args += ["-j", "DNAT", "--to-destination", target]
+            nat_rules.append(dnat_args)
+
+            flt_args = (
+                ["-d", f"{cfg.guest_ip}/32"] + flt_in
+                + ["-o", cfg.bridge, "-p", rule.protocol, "--dport", g_dport,
+                   "-m", "conntrack", "--ctstate", "NEW,ESTABLISHED,RELATED",
+                   "--ctstatus", "DNAT", "-j", "ACCEPT"]
+            )
+            t = tuple(flt_args)
+            if t not in flt_seen:
+                flt_seen.add(t)
+                flt_rules.append(flt_args)
+
+    return nat_rules, flt_rules
+
+
+def render_qemu_hook(configs: Dict[str, VMForwardConfig]) -> str:
+    enabled_cfgs = [c for _, c in sorted(configs.items()) if c.enabled]
+    lines = [
+        "#!/bin/sh",
+        f"{MANAGED_HEADER} -- DO NOT EDIT MANUALLY.",
+        f"# Generated from {forward_dir()}/*.yaml",
+        "# Regenerate with: sudo kvm-vm-forward rebuild",
+        "set -u",
+        "",
+        'VM_NAME="${1:-}"',
+        'OP="${2:-}"',
+        'SUB_OP="${3:-}"',
+        "",
+        "log_warn() {",
+        '  if command -v logger >/dev/null 2>&1; then',
+        '    logger -t kvm-vm-forward "$1" 2>/dev/null || true',
+        "  fi",
+        "}",
+        "",
+        "ensure_top_chains() {",
+        f"  iptables -w -t nat -N {TOP_NAT_CHAIN} 2>/dev/null || true",
+        '  first_nat=$(iptables -w -t nat -S PREROUTING 2>/dev/null | grep \'^-A PREROUTING \' | head -n 1 || true)',
+        f'  if [ "$first_nat" != "-A PREROUTING -j {TOP_NAT_CHAIN}" ]; then',
+        f"    while iptables -w -t nat -D PREROUTING -j {TOP_NAT_CHAIN} 2>/dev/null; do :; done",
+        f"    iptables -w -t nat -I PREROUTING 1 -j {TOP_NAT_CHAIN} || return 1",
+        "  fi",
+        f"  iptables -w -t filter -N {TOP_FLT_CHAIN} 2>/dev/null || true",
+        '  first_fwd=$(iptables -w -t filter -S FORWARD 2>/dev/null | grep \'^-A FORWARD \' | head -n 1 || true)',
+        f'  if [ "$first_fwd" != "-A FORWARD -j {TOP_FLT_CHAIN}" ]; then',
+        f"    while iptables -w -t filter -D FORWARD -j {TOP_FLT_CHAIN} 2>/dev/null; do :; done",
+        f"    iptables -w -t filter -I FORWARD 1 -j {TOP_FLT_CHAIN} || return 1",
+        "  fi",
+        "}",
+        "",
+        "remove_vm_chains() {",
+        '  nat_c="$1"',
+        '  flt_c="$2"',
+        f'  while iptables -w -t nat -D {TOP_NAT_CHAIN} -j "$nat_c" 2>/dev/null; do :; done',
+        '  iptables -w -t nat -F "$nat_c" 2>/dev/null || true',
+        '  iptables -w -t nat -X "$nat_c" 2>/dev/null || true',
+        f'  while iptables -w -t filter -D {TOP_FLT_CHAIN} -j "$flt_c" 2>/dev/null; do :; done',
+        '  iptables -w -t filter -F "$flt_c" 2>/dev/null || true',
+        '  iptables -w -t filter -X "$flt_c" 2>/dev/null || true',
+        "}",
+        "",
+        "cleanup_empty_top_chains() {",
+        f"  if iptables -w -t nat -S {TOP_NAT_CHAIN} 2>/dev/null | grep -q '^-A '; then",
+        "    :",
+        "  else",
+        f"    while iptables -w -t nat -D PREROUTING -j {TOP_NAT_CHAIN} 2>/dev/null; do :; done",
+        f"    iptables -w -t nat -X {TOP_NAT_CHAIN} 2>/dev/null || true",
+        "  fi",
+        f"  if iptables -w -t filter -S {TOP_FLT_CHAIN} 2>/dev/null | grep -q '^-A '; then",
+        "    :",
+        "  else",
+        f"    while iptables -w -t filter -D FORWARD -j {TOP_FLT_CHAIN} 2>/dev/null; do :; done",
+        f"    iptables -w -t filter -X {TOP_FLT_CHAIN} 2>/dev/null || true",
+        "  fi",
+        "}",
+        "",
+    ]
+
+    for cfg in enabled_cfgs:
+        h = vm_hash(cfg.vm)
+        nat_c = vm_nat_chain(cfg.vm)
+        flt_c = vm_flt_chain(cfg.vm)
+        nat_rules, flt_rules = build_vm_iptables_rules(cfg)
+        lines.append(f"apply_vm_{h}() {{")
+        lines.append("  ensure_top_chains || return 1")
+        lines.append(f"  iptables -w -t nat -N {nat_c} 2>/dev/null || true")
+        lines.append(f"  iptables -w -t nat -F {nat_c} || return 1")
+        for args in nat_rules:
+            quoted = " ".join(shlex.quote(a) for a in args)
+            lines.append(f"  iptables -w -t nat -A {nat_c} {quoted} || return 1")
+        lines.append(f"  if ! iptables -w -t nat -C {TOP_NAT_CHAIN} -j {nat_c} 2>/dev/null; then")
+        lines.append(f"    iptables -w -t nat -A {TOP_NAT_CHAIN} -j {nat_c} || return 1")
+        lines.append("  fi")
+        lines.append(f"  iptables -w -t filter -N {flt_c} 2>/dev/null || true")
+        lines.append(f"  iptables -w -t filter -F {flt_c} || return 1")
+        for args in flt_rules:
+            quoted = " ".join(shlex.quote(a) for a in args)
+            lines.append(f"  iptables -w -t filter -A {flt_c} {quoted} || return 1")
+        lines.append(f"  if ! iptables -w -t filter -C {TOP_FLT_CHAIN} -j {flt_c} 2>/dev/null; then")
+        lines.append(f"    iptables -w -t filter -A {TOP_FLT_CHAIN} -j {flt_c} || return 1")
+        lines.append("  fi")
+        lines.append("}")
+        lines.append("")
+
+    lines.append('case "$VM_NAME" in')
+    for cfg in enabled_cfgs:
+        h = vm_hash(cfg.vm)
+        nat_c = vm_nat_chain(cfg.vm)
+        flt_c = vm_flt_chain(cfg.vm)
+        lines.append(f"  {shlex.quote(cfg.vm)})")
+        lines.append('    case "$OP" in')
+        lines.append("      start)")
+        lines.append('        if [ "$SUB_OP" = "begin" ] || [ "$SUB_OP" = "-" ] || [ -z "$SUB_OP" ]; then')
+        lines.append(f"          apply_vm_{h} || exit 1")
+        lines.append("        fi")
+        lines.append("        ;;")
+        lines.append("      reconnect)")
+        lines.append('        if [ "$SUB_OP" = "begin" ] || [ "$SUB_OP" = "-" ] || [ -z "$SUB_OP" ]; then')
+        lines.append(f'          apply_vm_{h} || log_warn "reconnect apply failed for {cfg.vm}"')
+        lines.append("        fi")
+        lines.append("        ;;")
+        lines.append("      stopped)")
+        lines.append('        if [ "$SUB_OP" = "end" ] || [ "$SUB_OP" = "-" ] || [ -z "$SUB_OP" ]; then')
+        lines.append(f"          remove_vm_chains {nat_c} {flt_c}")
+        lines.append("          cleanup_empty_top_chains")
+        lines.append("        fi")
+        lines.append("        ;;")
+        lines.append("    esac")
+        lines.append("    ;;")
+    lines.append("esac")
+    lines.append("exit 0")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_network_hook(configs: Dict[str, VMForwardConfig]) -> str:
+    networks = sorted({c.network for c in configs.values() if c.enabled})
+    lines = [
+        "#!/bin/sh",
+        f"{MANAGED_HEADER} -- DO NOT EDIT MANUALLY.",
+        f"# Keeps {TOP_FLT_CHAIN} above LIBVIRT_FWI when a managed NAT network restarts.",
+        "set -u",
+        "",
+        'NET_NAME="${1:-}"',
+        'OP="${2:-}"',
+        "",
+    ]
+    if networks:
+        case_pat = "|".join(shlex.quote(n) for n in networks)
+        lines.extend([
+            'case "$NET_NAME" in',
+            f"  {case_pat})",
+            '    if [ "$OP" = "started" ]; then',
+            f"      if iptables -w -t filter -L {TOP_FLT_CHAIN} -n >/dev/null 2>&1; then",
+            f"        while iptables -w -t filter -D FORWARD -j {TOP_FLT_CHAIN} 2>/dev/null; do :; done",
+            f"        iptables -w -t filter -I FORWARD 1 -j {TOP_FLT_CHAIN} 2>/dev/null || true",
+            "      fi",
+            f"      if iptables -w -t nat -L {TOP_NAT_CHAIN} -n >/dev/null 2>&1; then",
+            f"        while iptables -w -t nat -D PREROUTING -j {TOP_NAT_CHAIN} 2>/dev/null; do :; done",
+            f"        iptables -w -t nat -I PREROUTING 1 -j {TOP_NAT_CHAIN} 2>/dev/null || true",
+            "      fi",
+            "    fi",
+            "    ;;",
+            "esac",
+        ])
+    lines.append("exit 0")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def sync_hook_files(configs: Dict[str, VMForwardConfig]) -> Tuple[bool, bool]:
+    """Write or remove managed hook files.
+
+    Returns (created_any_new_hook, removed_hooks).
+    """
+    enabled_any = any(c.enabled for c in configs.values())
+    q_path = qemu_hook_path()
+    n_path = network_hook_path()
+
+    if not enabled_any:
+        removed = False
+        for p in (q_path, n_path):
+            if p.exists():
+                p.unlink()
+                removed = True
+        return False, removed
+
+    created = (not q_path.exists()) or (not n_path.exists())
+    atomic_write_text(q_path, render_qemu_hook(configs), 0o755)
+    atomic_write_text(n_path, render_network_hook(configs), 0o755)
+    return created, False
+
+
+# ---------------------------------------------------------------------------
+# Live iptables reconciliation & drift inspection
+# ---------------------------------------------------------------------------
+
+def ipt(table: str, args: Sequence[str], *, check: bool = True) -> subprocess.CompletedProcess:
+    return run(["iptables", "-w", "-t", table, *args], check=check)
+
+
+def ensure_live_top_chains() -> None:
+    ipt("nat", ["-N", TOP_NAT_CHAIN], check=False)
+    p_pre = ipt("nat", ["-S", "PREROUTING"], check=False)
+    pre_rules = [ln.strip() for ln in p_pre.stdout.splitlines() if ln.startswith("-A PREROUTING ")]
+    if not pre_rules or pre_rules[0] != f"-A PREROUTING -j {TOP_NAT_CHAIN}":
+        while ipt("nat", ["-D", "PREROUTING", "-j", TOP_NAT_CHAIN], check=False).returncode == 0:
+            pass
+        ipt("nat", ["-I", "PREROUTING", "1", "-j", TOP_NAT_CHAIN], check=True)
+
+    ipt("filter", ["-N", TOP_FLT_CHAIN], check=False)
+    p_fwd = ipt("filter", ["-S", "FORWARD"], check=False)
+    fwd_rules = [ln.strip() for ln in p_fwd.stdout.splitlines() if ln.startswith("-A FORWARD ")]
+    if not fwd_rules or fwd_rules[0] != f"-A FORWARD -j {TOP_FLT_CHAIN}":
+        while ipt("filter", ["-D", "FORWARD", "-j", TOP_FLT_CHAIN], check=False).returncode == 0:
+            pass
+        ipt("filter", ["-I", "FORWARD", "1", "-j", TOP_FLT_CHAIN], check=True)
+
+
+def apply_live_vm_rules(cfg: VMForwardConfig) -> None:
+    ensure_live_top_chains()
+    nat_c = vm_nat_chain(cfg.vm)
+    flt_c = vm_flt_chain(cfg.vm)
+    nat_rules, flt_rules = build_vm_iptables_rules(cfg)
+
+    ipt("nat", ["-N", nat_c], check=False)
+    ipt("nat", ["-F", nat_c], check=True)
+    for args in nat_rules:
+        ipt("nat", ["-A", nat_c, *args], check=True)
+    if ipt("nat", ["-C", TOP_NAT_CHAIN, "-j", nat_c], check=False).returncode != 0:
+        ipt("nat", ["-A", TOP_NAT_CHAIN, "-j", nat_c], check=True)
+
+    ipt("filter", ["-N", flt_c], check=False)
+    ipt("filter", ["-F", flt_c], check=True)
+    for args in flt_rules:
+        ipt("filter", ["-A", flt_c, *args], check=True)
+    if ipt("filter", ["-C", TOP_FLT_CHAIN, "-j", flt_c], check=False).returncode != 0:
+        ipt("filter", ["-A", TOP_FLT_CHAIN, "-j", flt_c], check=True)
+
+
+def remove_live_vm_rules(vm_name: str) -> None:
+    nat_c = vm_nat_chain(vm_name)
+    flt_c = vm_flt_chain(vm_name)
+    remove_live_chain_pair(nat_c, flt_c)
+
+
+def remove_live_chain_pair(nat_c: str, flt_c: str) -> None:
+    while ipt("nat", ["-D", TOP_NAT_CHAIN, "-j", nat_c], check=False).returncode == 0:
+        pass
+    ipt("nat", ["-F", nat_c], check=False)
+    ipt("nat", ["-X", nat_c], check=False)
+
+    while ipt("filter", ["-D", TOP_FLT_CHAIN, "-j", flt_c], check=False).returncode == 0:
+        pass
+    ipt("filter", ["-F", flt_c], check=False)
+    ipt("filter", ["-X", flt_c], check=False)
+
+
+def cleanup_live_empty_top_chains() -> None:
+    p_nat = ipt("nat", ["-S", TOP_NAT_CHAIN], check=False)
+    if p_nat.returncode == 0:
+        has_rules = any(line.startswith("-A ") for line in p_nat.stdout.splitlines())
+        if not has_rules:
+            while ipt("nat", ["-D", "PREROUTING", "-j", TOP_NAT_CHAIN], check=False).returncode == 0:
+                pass
+            ipt("nat", ["-X", TOP_NAT_CHAIN], check=False)
+
+    p_flt = ipt("filter", ["-S", TOP_FLT_CHAIN], check=False)
+    if p_flt.returncode == 0:
+        has_rules = any(line.startswith("-A ") for line in p_flt.stdout.splitlines())
+        if not has_rules:
+            while ipt("filter", ["-D", "FORWARD", "-j", TOP_FLT_CHAIN], check=False).returncode == 0:
+                pass
+            ipt("filter", ["-X", TOP_FLT_CHAIN], check=False)
+
+
+def list_live_managed_chains(table: str, prefix: str) -> List[str]:
+    proc = ipt(table, ["-S"], check=False)
+    if proc.returncode != 0:
+        return []
+    chains = []
+    for line in proc.stdout.splitlines():
+        m = re.match(r"^-N\s+(\S+)$", line.strip())
+        if m and m.group(1).startswith(prefix):
+            chains.append(m.group(1))
+    return sorted(chains)
+
+
+def prune_orphan_live_chains(expected_active_vms: Iterable[str]) -> List[str]:
+    expected_nat = {vm_nat_chain(v) for v in expected_active_vms}
+    expected_flt = {vm_flt_chain(v) for v in expected_active_vms}
+    removed: List[str] = []
+    for c in list_live_managed_chains("nat", VM_NAT_PREFIX):
+        if c not in expected_nat:
+            while ipt("nat", ["-D", TOP_NAT_CHAIN, "-j", c], check=False).returncode == 0:
+                pass
+            ipt("nat", ["-F", c], check=False)
+            ipt("nat", ["-X", c], check=False)
+            removed.append(f"nat/{c}")
+    for c in list_live_managed_chains("filter", VM_FLT_PREFIX):
+        if c not in expected_flt:
+            while ipt("filter", ["-D", TOP_FLT_CHAIN, "-j", c], check=False).returncode == 0:
+                pass
+            ipt("filter", ["-F", c], check=False)
+            ipt("filter", ["-X", c], check=False)
+            removed.append(f"filter/{c}")
+    cleanup_live_empty_top_chains()
+    return removed
+
+
+def _normalize_ipt_rule_line(line: str) -> str:
+    """Normalize iptables -S formatting differences for drift comparison."""
+    tokens = shlex.split(line)
+    # Extract leading -A <chain>
+    prefix: List[str] = []
+    i = 0
+    if len(tokens) >= 2 and tokens[0] == "-A":
+        prefix = tokens[:2]
+        i = 2
+
+    parts: List[Tuple[int, str]] = []
+    # Canonical ordering buckets matching iptables -S output:
+    # 0:-s, 1:-d, 2:-i, 3:-o, 4:-p, 5:other/matches, 6:-j/target
+    order_map = {"-s": 0, "-d": 1, "-i": 2, "-o": 3, "-p": 4, "-j": 6}
+    while i < len(tokens):
+        neg = False
+        if tokens[i] == "!" and i + 1 < len(tokens):
+            neg = True
+            i += 1
+        tok = tokens[i]
+        # Skip implicit `-m tcp` / `-m udp` printed by iptables -S.
+        if not neg and tok == "-m" and i + 1 < len(tokens) and tokens[i + 1] in {"tcp", "udp"}:
+            i += 2
+            continue
+        if tok in {"-s", "-d", "-i", "-o", "-p", "-j", "-m", "--dport", "--dst-type",
+                   "--ctstate", "--ctstatus", "--to-destination"} and i + 1 < len(tokens):
+            val = tokens[i + 1]
+            if tok in {"-s", "-d"} and "/" not in val:
+                val = f"{val}/32"
+            elif tok in {"--ctstate", "--ctstatus"}:
+                val = ",".join(sorted(val.split(",")))
+            chunk = f"! {tok} {val}" if neg else f"{tok} {val}"
+            bucket = order_map.get(tok, 6 if tok == "--to-destination" else 5)
+            parts.append((bucket, chunk))
+            i += 2
+            continue
+        chunk = f"! {tok}" if neg else tok
+        parts.append((5, chunk))
+        i += 1
+
+    # Preserve relative order within matches (bucket 5) and target (bucket 6),
+    # while canonicalizing core header flags (buckets 0..4).
+    ordered = sorted(parts, key=lambda x: x[0])
+    return " ".join(prefix + [p[1] for p in ordered])
+
+
+def live_chain_matches(table: str, chain: str, expected_rules: Sequence[Sequence[str]]) -> bool:
+    proc = ipt(table, ["-S", chain], check=False)
+    if proc.returncode != 0:
+        return False
+    live_lines = [
+        _normalize_ipt_rule_line(line)
+        for line in proc.stdout.splitlines()
+        if line.startswith(f"-A {chain} ")
+    ]
+    expected_lines = [
+        _normalize_ipt_rule_line(" ".join(["-A", chain, *args]))
+        for args in expected_rules
+    ]
+    return live_lines == expected_lines
+
+
+def forward_jump_before_libvirt() -> Tuple[bool, str]:
+    proc = ipt("filter", ["-S", "FORWARD"], check=False)
+    if proc.returncode != 0:
+        return False, "Could not inspect filter/FORWARD"
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.startswith("-A FORWARD ")]
+    fwd_idx: Optional[int] = None
+    lib_idx: Optional[int] = None
+    for idx, line in enumerate(lines):
+        if f"-j {TOP_FLT_CHAIN}" in line and fwd_idx is None:
+            fwd_idx = idx
+        if "-j LIBVIRT_FWI" in line and lib_idx is None:
+            lib_idx = idx
+    if fwd_idx is None:
+        return False, f"FORWARD is missing jump to {TOP_FLT_CHAIN}"
+    if lib_idx is not None and fwd_idx > lib_idx:
+        return False, f"{TOP_FLT_CHAIN} appears after LIBVIRT_FWI in FORWARD (run 'kvm-vm-forward rebuild')"
+    return True, f"{TOP_FLT_CHAIN} is positioned before LIBVIRT_FWI"
+
+
+# ---------------------------------------------------------------------------
+# Operator notices (never reboot VMs automatically)
+# ---------------------------------------------------------------------------
+
+def detect_daemon_restart_hint() -> str:
+    if shutil.which("systemctl") is not None:
+        if run(["systemctl", "is-active", "--quiet", "virtqemud.socket"]).returncode == 0 or \
+           run(["systemctl", "is-active", "--quiet", "virtqemud.service"]).returncode == 0:
+            return "sudo systemctl restart virtqemud virtnetworkd"
+    return "sudo systemctl restart libvirtd"
+
+
+def print_first_hook_notice() -> None:
+    cmd = detect_daemon_restart_hint()
+    print(
+        "\nNOTICE: First-time libvirt hook installation detected.\n"
+        "  Libvirt only scans /etc/libvirt/hooks/ when its daemon starts.\n"
+        f"  Run once so future VM restarts trigger the hook: {cmd}\n"
+        "  (Restarting the libvirt daemon does NOT reboot running VMs.)"
+    )
+
+
+def print_check_items(items: Sequence[CheckItem], *, show_ok: bool = True) -> None:
+    for item in items:
+        if not show_ok and item.status == "OK":
+            continue
+        print(f"[{item.status:4s}] {item.name}: {item.message}")
+
+
+def fail_if_any(items: Sequence[CheckItem]) -> None:
+    fails = [i for i in items if i.status == "FAIL"]
+    if fails:
+        print_check_items(items, show_ok=False)
+        raise ForwardError(f"Preflight failed ({len(fails)} error(s)); no changes were made")
+
+
+# ---------------------------------------------------------------------------
+# Subcommand implementations
+# ---------------------------------------------------------------------------
+
+def cmd_check(args: argparse.Namespace) -> int:
+    require_commands(["virsh", "iptables"])
+    items: List[CheckItem] = []
+    items.append(check_libvirt_version())
+    items.append(check_ip_forward())
+
+    net_name = args.network
+    vm_info: Optional[VMDomainInfo] = None
+    vm_mac = ""
+    if args.vm:
+        validate_vm_name(args.vm)
+        vm_info = inspect_vm_domain(args.vm)
+        if vm_info is None:
+            items.append(CheckItem("vm", "FAIL", f"VM '{args.vm}' not found in libvirt"))
+        elif not vm_info.nat_interfaces:
+            items.append(CheckItem("vm", "FAIL", f"VM '{args.vm}' has no libvirt virtual network interface"))
+        else:
+            if net_name:
+                matches = [m for n, m in vm_info.nat_interfaces if n == net_name]
+                if not matches:
+                    items.append(CheckItem("vm", "FAIL", f"VM '{args.vm}' is not attached to network '{net_name}'"))
+                else:
+                    vm_mac = matches[0]
+                    items.append(CheckItem("vm", "OK", f"VM '{args.vm}' ({vm_info.state}) attached to '{net_name}' ({vm_mac})"))
+            elif len(vm_info.nat_interfaces) == 1:
+                net_name, vm_mac = vm_info.nat_interfaces[0]
+                items.append(CheckItem("vm", "OK", f"VM '{args.vm}' ({vm_info.state}) attached to '{net_name}' ({vm_mac})"))
+            else:
+                nets = ", ".join(n for n, _ in vm_info.nat_interfaces)
+                items.append(CheckItem("vm", "FAIL", f"VM '{args.vm}' has multiple networks ({nets}); pass --network"))
+
+    net_name = net_name or "default"
+    net_info: Optional[LibvirtNetworkInfo] = None
+    try:
+        net_info = inspect_libvirt_network(net_name)
+        items.extend(validate_nat_network_info(net_info))
+    except ForwardError as exc:
+        items.append(CheckItem("nat_network", "FAIL", str(exc)))
+
+    expect_active_nat = bool(net_info and net_info.active and net_info.forward_mode == "nat")
+    items.extend(check_firewall_backend(expect_active_nat=expect_active_nat))
+
+    if vm_info is not None and net_info is not None and expect_active_nat and vm_mac:
+        _, ip_items = resolve_and_validate_guest_ip(vm_info, net_info, vm_mac, args.guest_ip)
+        items.extend(ip_items)
+
+    items.extend(check_hook_paths())
+    items.extend(check_host_firewall_coexistence())
+
+    has_fail = any(i.status == "FAIL" for i in items)
+    if args.json:
+        print(json.dumps({"ok": not has_fail, "checks": [i.to_dict() for i in items]}, indent=2))
+    else:
+        print_check_items(items, show_ok=True)
+    return 1 if has_fail else 0
+
+
+def _build_config_from_set_args(args: argparse.Namespace) -> Tuple[VMForwardConfig, VMDomainInfo, LibvirtNetworkInfo, List[CheckItem]]:
+    vm_name = validate_vm_name(args.vm)
+    vm_info = inspect_vm_domain(vm_name)
+    if vm_info is None:
+        raise ForwardError(f"VM '{vm_name}' not found in libvirt")
+    if not vm_info.nat_interfaces:
+        raise ForwardError(f"VM '{vm_name}' has no libvirt virtual network interface (NAT required)")
+
+    file_data: Dict[str, Any] = {}
+    if args.file:
+        path = Path(args.file)
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as exc:
+            raise ForwardError(f"Could not read rule file {path}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ForwardError(f"Rule file {path} must be a YAML mapping")
+        if loaded.get("vm") and str(loaded["vm"]) != vm_name:
+            raise ForwardError(f"Rule file vm '{loaded['vm']}' does not match CLI VM '{vm_name}'")
+        file_data = loaded
+
+    requested_net = args.network or file_data.get("network")
+    if requested_net:
+        matches = [m for n, m in vm_info.nat_interfaces if n == requested_net]
+        if not matches:
+            raise ForwardError(f"VM '{vm_name}' is not attached to libvirt network '{requested_net}'")
+        net_name, vm_mac = str(requested_net), matches[0]
+    elif len(vm_info.nat_interfaces) == 1:
+        net_name, vm_mac = vm_info.nat_interfaces[0]
+    else:
+        nets = ", ".join(n for n, _ in vm_info.nat_interfaces)
+        raise ForwardError(f"VM '{vm_name}' has multiple libvirt networks ({nets}); specify --network")
+
+    net_info = inspect_libvirt_network(net_name)
+
+    items: List[CheckItem] = []
+    items.append(check_libvirt_version())
+    items.append(check_ip_forward())
+    items.extend(validate_nat_network_info(net_info))
+    expect_active_nat = bool(net_info.active and net_info.forward_mode == "nat")
+    items.extend(check_firewall_backend(expect_active_nat=expect_active_nat))
+    items.extend(check_hook_paths())
+
+    explicit_guest_ip = args.guest_ip or file_data.get("guest_ip")
+    guest_ip: Optional[str] = None
+    if expect_active_nat:
+        guest_ip, ip_items = resolve_and_validate_guest_ip(vm_info, net_info, vm_mac, explicit_guest_ip)
+        items.extend(ip_items)
+
+    # Parse defaults and rules before failing so operator gets complete feedback.
+    default_listen_ip_raw = args.listen_ip or file_data.get("listen_ip")
+    default_listen_ip = (
+        str(parse_ipv4_address(default_listen_ip_raw, field_name="listen_ip"))
+        if default_listen_ip_raw else None
+    )
+    default_iface_raw = args.interface or file_data.get("interface")
+    default_interface = validate_iface_name(default_iface_raw) if default_iface_raw else None
+
+    default_allow_raw = args.allow if args.allow else file_data.get("default_allow")
+    default_deny_raw = args.deny if args.deny else file_data.get("default_deny")
+    default_allow, _ = parse_ip_selector_list(default_allow_raw, field_name="allow")
+    default_deny, _ = parse_ip_selector_list(default_deny_raw, field_name="deny")
+    if default_allow and default_deny:
+        raise ForwardError("Cannot set both --allow and --deny at VM default level")
+
+    rules: List[ForwardRule] = []
+    if args.file:
+        raw_rules = file_data.get("rules")
+        if not isinstance(raw_rules, list) or not raw_rules:
+            raise ForwardError(f"Rule file {args.file} must contain a non-empty 'rules' list")
+        for r in raw_rules:
+            rules.extend(
+                normalize_rule_dict(
+                    r,
+                    default_listen_ip=default_listen_ip,
+                    default_interface=default_interface,
+                    default_allow=default_allow,
+                    default_deny=default_deny,
+                )
+            )
+    if args.rule:
+        for spec in args.rule:
+            rules.extend(
+                parse_cli_rule_spec(
+                    spec,
+                    default_listen_ip=default_listen_ip,
+                    default_interface=default_interface,
+                    default_allow=default_allow,
+                    default_deny=default_deny,
+                )
+            )
+    if not rules:
+        raise ForwardError("At least one --rule or --file with rules is required")
+
+    enabled = not args.disabled
+    if args.file and not args.disabled and "enabled" in file_data:
+        if not isinstance(file_data["enabled"], bool):
+            raise ForwardError("Field 'enabled' in rule file must be boolean")
+        enabled = file_data["enabled"]
+
+    fail_if_any(items)
+    assert guest_ip is not None and net_info.bridge is not None
+
+    cfg = VMForwardConfig(
+        vm=vm_name,
+        enabled=enabled,
+        network=net_name,
+        bridge=net_info.bridge,
+        guest_ip=guest_ip,
+        rules=rules,
+        listen_ip=default_listen_ip,
+        interface=default_interface,
+        default_allow=default_allow,
+        default_deny=default_deny,
+    )
+
+    items.extend(validate_host_selectors(cfg.rules, net_info))
+    other_configs = load_all_configs()
+    items.extend(check_rule_conflicts(cfg, other_configs))
+    items.extend(check_host_port_conflicts(cfg, net_info, force_host_port=args.force_host_port))
+    items.extend(check_host_firewall_coexistence())
+    fail_if_any(items)
+
+    return cfg, vm_info, net_info, items
+
+
+def _print_preview(cfg: VMForwardConfig) -> None:
+    print("# Normalized rule configuration:")
+    print(yaml.safe_dump(cfg.to_dict(), sort_keys=False, allow_unicode=False).rstrip())
+    nat_rules, flt_rules = build_vm_iptables_rules(cfg)
+    nat_c = vm_nat_chain(cfg.vm)
+    flt_c = vm_flt_chain(cfg.vm)
+    print("\n# Planned iptables rules:")
+    for args in nat_rules:
+        print(f"  iptables -w -t nat -A {nat_c} {' '.join(args)}")
+    for args in flt_rules:
+        print(f"  iptables -w -t filter -A {flt_c} {' '.join(args)}")
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        require_root()
+    require_commands(["virsh", "iptables"])
+
+    with (contextlib.nullcontext() if args.dry_run else forward_lock()):
+        cfg, vm_info, _, items = _build_config_from_set_args(args)
+        for item in items:
+            if item.status == "WARN":
+                print(f"[WARN] {item.name}: {item.message}")
+
+        if args.dry_run:
+            _print_preview(cfg)
+            print("\nDry run passed; no files, hooks, or iptables rules were modified.")
+            return 0
+
+        configs = load_all_configs()
+        existed = cfg.vm in configs
+        configs[cfg.vm] = cfg
+        path = save_vm_config(cfg)
+        created_hook, _ = sync_hook_files(configs)
+
+        verb = "Updated" if existed else "Saved"
+        print(f"{verb} forwarding rules for '{cfg.vm}' -> {path}")
+
+        if args.no_apply:
+            print("Skipped live iptables changes (--no-apply).")
+            if vm_info.state == "running":
+                print(
+                    f"NOTICE: VM '{cfg.vm}' is currently running. Run 'sudo kvm-vm-forward rebuild' "
+                    "to apply immediately, or manually restart the VM for the hook to take effect."
+                )
+        else:
+            if cfg.enabled and vm_info.state == "running":
+                apply_live_vm_rules(cfg)
+                print(f"Applied live iptables rules for running VM '{cfg.vm}' (no VM reboot required).")
+            else:
+                remove_live_vm_rules(cfg.vm)
+                cleanup_live_empty_top_chains()
+                if not cfg.enabled:
+                    print(f"VM '{cfg.vm}' forwarding rules are disabled; live iptables rules removed.")
+                else:
+                    print(
+                        f"VM '{cfg.vm}' is currently '{vm_info.state}'; hook is ready and rules will "
+                        "activate automatically on next VM start (kvm-vm-forward does not start VMs)."
+                    )
+
+        if created_hook:
+            print_first_hook_notice()
+    return 0
+
+
+def format_access(rule: ForwardRule) -> str:
+    if rule.allow:
+        return "allow:" + ",".join(rule.allow)
+    if rule.deny:
+        return "deny:" + ",".join(rule.deny)
+    return "all"
+
+
+def format_bind(rule: ForwardRule) -> str:
+    parts = []
+    if rule.interface:
+        parts.append(f"if={rule.interface}")
+    if rule.listen_ip:
+        parts.append(f"ip={rule.listen_ip}")
+    return ",".join(parts) if parts else "*"
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    configs = load_all_configs()
+    if args.vm:
+        validate_vm_name(args.vm)
+        if args.vm not in configs:
+            if args.json:
+                print(json.dumps({"forwards": []}, indent=2))
+            else:
+                print(f"No forwarding rules configured for '{args.vm}'.")
+            return 0
+        configs = {args.vm: configs[args.vm]}
+
+    rows: List[Dict[str, Any]] = []
+    for vm_name, cfg in sorted(configs.items()):
+        if args.enabled and not cfg.enabled:
+            continue
+        if args.disabled and cfg.enabled:
+            continue
+        vm_state = "unknown"
+        if shutil.which("virsh"):
+            info = inspect_vm_domain(vm_name)
+            vm_state = info.state if info is not None else "missing"
+        for r in cfg.rules:
+            rows.append({
+                "vm": vm_name,
+                "status": "enabled" if cfg.enabled else "disabled",
+                "vm_state": vm_state,
+                "network": cfg.network,
+                "guest_ip": cfg.guest_ip,
+                "protocol": r.protocol,
+                "host_port": r.host_port.to_yaml_str(),
+                "guest_port": r.guest_port.to_yaml_str(),
+                "bind": format_bind(r),
+                "access": format_access(r),
+                "comment": r.comment,
+            })
+
+    if args.json:
+        print(json.dumps({"forwards": rows}, indent=2))
+        return 0
+    if not rows:
+        print("No forwarding rules configured.")
+        return 0
+
+    headers = ["VM", "STATUS", "VM_STATE", "NET", "GUEST_IP", "PROTO", "HOST_PORT", "GUEST_PORT", "BIND", "ACCESS", "COMMENT"]
+    keys = ["vm", "status", "vm_state", "network", "guest_ip", "protocol", "host_port", "guest_port", "bind", "access", "comment"]
+    widths = [max(len(h), *(len(str(row[k])) for row in rows)) for h, k in zip(headers, keys)]
+    fmt = "  ".join(f"{{:{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print(fmt.format(*("-" * w for w in widths)))
+    for row in rows:
+        print(fmt.format(*(str(row[k]) for k in keys)))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    vm_name = validate_vm_name(args.vm)
+    path = vm_config_path(vm_name)
+    if not path.is_file():
+        raise ForwardError(f"No forwarding rules configured for VM '{vm_name}' ({path})")
+    cfg = load_vm_config_file(path)
+    nat_rules, flt_rules = build_vm_iptables_rules(cfg)
+    nat_c = vm_nat_chain(cfg.vm)
+    flt_c = vm_flt_chain(cfg.vm)
+
+    if args.json:
+        payload = cfg.to_dict()
+        payload["config_path"] = str(path)
+        payload["chains"] = {"nat": nat_c, "filter": flt_c}
+        payload["iptables"] = {
+            "nat": [f"iptables -w -t nat -A {nat_c} {' '.join(a)}" for a in nat_rules],
+            "filter": [f"iptables -w -t filter -A {flt_c} {' '.join(a)}" for a in flt_rules],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"# Config: {path}")
+    print(f"# Chains: nat/{nat_c}, filter/{flt_c}")
+    print(yaml.safe_dump(cfg.to_dict(), sort_keys=False, allow_unicode=False).rstrip())
+    print("\n# Effective iptables rules:")
+    for a in nat_rules:
+        print(f"  iptables -w -t nat -A {nat_c} {' '.join(a)}")
+    for a in flt_rules:
+        print(f"  iptables -w -t filter -A {flt_c} {' '.join(a)}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    require_commands(["virsh", "iptables"])
+    configs = load_all_configs()
+    target_vms = [validate_vm_name(args.vm)] if args.vm else sorted(configs.keys())
+    if args.vm and args.vm not in configs:
+        raise ForwardError(f"No forwarding rules configured for VM '{args.vm}'")
+
+    enabled_any = any(c.enabled for c in configs.values())
+    q_path = qemu_hook_path()
+    n_path = network_hook_path()
+    if enabled_any:
+        q_ok = q_path.is_file() and q_path.read_text(encoding="utf-8") == render_qemu_hook(configs)
+        n_ok = n_path.is_file() and n_path.read_text(encoding="utf-8") == render_network_hook(configs)
+    else:
+        q_ok = not q_path.exists()
+        n_ok = not n_path.exists()
+
+    vm_reports: List[Dict[str, Any]] = []
+    any_running_enabled = False
+    has_issues = not (q_ok and n_ok)
+
+    for vm_name in target_vms:
+        cfg = configs[vm_name]
+        info = inspect_vm_domain(vm_name)
+        nat_c = vm_nat_chain(vm_name)
+        flt_c = vm_flt_chain(vm_name)
+        nat_exists = live_iptables_has_chain("nat", nat_c)
+        flt_exists = live_iptables_has_chain("filter", flt_c)
+        notes: List[str] = []
+
+        if info is None:
+            sync_state = "ORPHAN_VM"
+            notes.append(f"VM '{vm_name}' does not exist in libvirt; run 'kvm-vm-forward delete {vm_name}'")
+            has_issues = True
+        elif cfg.enabled and info.state == "running":
+            any_running_enabled = True
+            nat_rules, flt_rules = build_vm_iptables_rules(cfg)
+            nat_ok = live_chain_matches("nat", nat_c, nat_rules) and (
+                ipt("nat", ["-C", TOP_NAT_CHAIN, "-j", nat_c], check=False).returncode == 0
+            )
+            flt_ok = live_chain_matches("filter", flt_c, flt_rules) and (
+                ipt("filter", ["-C", TOP_FLT_CHAIN, "-j", flt_c], check=False).returncode == 0
+            )
+            if nat_ok and flt_ok:
+                sync_state = "SYNCED"
+            else:
+                sync_state = "DRIFT"
+                notes.append("Live iptables rules differ from config; run 'sudo kvm-vm-forward rebuild'")
+                has_issues = True
+            # Check DHCP lease mismatch if possible
+            macs = [m for n, m in info.nat_interfaces if n == cfg.network and m]
+            if macs:
+                live_lease = list_dhcp_leases_by_mac(cfg.network).get(macs[0])
+                if live_lease and live_lease != cfg.guest_ip:
+                    notes.append(f"Running VM lease is {live_lease}, expected {cfg.guest_ip}")
+                    has_issues = True
+        elif cfg.enabled:
+            if nat_exists or flt_exists:
+                sync_state = "DRIFT"
+                notes.append("VM is not running but live iptables chains still exist; run 'rebuild'")
+                has_issues = True
+            else:
+                sync_state = "INACTIVE"
+                notes.append(f"VM is {info.state}; hook will apply rules on start")
+        else:
+            if nat_exists or flt_exists:
+                sync_state = "DRIFT"
+                notes.append("Forwarding is disabled but live iptables chains still exist; run 'rebuild'")
+                has_issues = True
+            else:
+                sync_state = "DISABLED"
+
+        vm_reports.append({
+            "vm": vm_name,
+            "enabled": cfg.enabled,
+            "vm_state": info.state if info else "missing",
+            "guest_ip": cfg.guest_ip,
+            "rules_count": len(cfg.rules),
+            "sync_state": sync_state,
+            "notes": notes,
+        })
+
+    fwd_order_ok = True
+    fwd_order_msg = "No running enabled VMs"
+    if any_running_enabled:
+        fwd_order_ok, fwd_order_msg = forward_jump_before_libvirt()
+        if not fwd_order_ok:
+            has_issues = True
+
+    # Detect orphan live iptables chains
+    known_nat = {vm_nat_chain(v) for v in configs}
+    known_flt = {vm_flt_chain(v) for v in configs}
+    orphan_chains = [
+        f"nat/{c}" for c in list_live_managed_chains("nat", VM_NAT_PREFIX) if c not in known_nat
+    ] + [
+        f"filter/{c}" for c in list_live_managed_chains("filter", VM_FLT_PREFIX) if c not in known_flt
+    ]
+    if orphan_chains:
+        has_issues = True
+
+    if args.json:
+        print(json.dumps({
+            "ok": not has_issues,
+            "hooks": {"qemu_in_sync": q_ok, "network_in_sync": n_ok},
+            "forward_order": {"ok": fwd_order_ok, "message": fwd_order_msg},
+            "orphan_chains": orphan_chains,
+            "vms": vm_reports,
+        }, indent=2))
+        return 1 if has_issues else 0
+
+    print(f"Hooks: qemu.d={'OK' if q_ok else 'DRIFT'}, network.d={'OK' if n_ok else 'DRIFT'}")
+    print(f"FORWARD chain order: {'OK' if fwd_order_ok else 'DRIFT'} ({fwd_order_msg})")
+    if orphan_chains:
+        print("Orphan iptables chains: " + ", ".join(orphan_chains) + " (run 'sudo kvm-vm-forward rebuild')")
+    if not vm_reports:
+        print("No forwarding rules configured.")
+    else:
+        for rep in vm_reports:
+            note_s = f" -- {'; '.join(rep['notes'])}" if rep["notes"] else ""
+            print(
+                f"  {rep['vm']}: {rep['sync_state']} "
+                f"(enabled={rep['enabled']}, vm={rep['vm_state']}, ip={rep['guest_ip']}, "
+                f"rules={rep['rules_count']}){note_s}"
+            )
+    return 1 if has_issues else 0
+
+
+def cmd_toggle(args: argparse.Namespace, *, enable: bool) -> int:
+    if not args.dry_run:
+        require_root()
+    require_commands(["virsh", "iptables"])
+    vm_name = validate_vm_name(args.vm)
+
+    with (contextlib.nullcontext() if args.dry_run else forward_lock()):
+        path = vm_config_path(vm_name)
+        if not path.is_file():
+            raise ForwardError(f"No forwarding rules configured for VM '{vm_name}' ({path})")
+        configs = load_all_configs()
+        cfg = configs[vm_name]
+
+        if enable:
+            vm_info = inspect_vm_domain(vm_name)
+            if vm_info is None:
+                raise ForwardError(f"VM '{vm_name}' not found in libvirt")
+            net_info = inspect_libvirt_network(cfg.network)
+            matches = [m for n, m in vm_info.nat_interfaces if n == cfg.network]
+            if not matches:
+                raise ForwardError(f"VM '{vm_name}' is no longer attached to network '{cfg.network}'")
+            items: List[CheckItem] = []
+            items.append(check_libvirt_version())
+            items.append(check_ip_forward())
+            items.extend(validate_nat_network_info(net_info))
+            expect_active = bool(net_info.active and net_info.forward_mode == "nat")
+            items.extend(check_firewall_backend(expect_active_nat=expect_active))
+            items.extend(check_hook_paths())
+            if expect_active:
+                _, ip_items = resolve_and_validate_guest_ip(vm_info, net_info, matches[0], cfg.guest_ip)
+                items.extend(ip_items)
+            cfg.enabled = True
+            items.extend(validate_host_selectors(cfg.rules, net_info))
+            items.extend(check_rule_conflicts(cfg, configs))
+            items.extend(check_host_port_conflicts(cfg, net_info, force_host_port=args.force_host_port))
+            fail_if_any(items)
+            for item in items:
+                if item.status == "WARN":
+                    print(f"[WARN] {item.name}: {item.message}")
+        else:
+            items = check_hook_paths()
+            fail_if_any(items)
+            cfg.enabled = False
+            vm_info = inspect_vm_domain(vm_name)
+
+        if args.dry_run:
+            action = "enable" if enable else "disable"
+            print(f"Dry run: would {action} forwarding rules for '{vm_name}' ({len(cfg.rules)} rule(s)).")
+            return 0
+
+        configs[vm_name] = cfg
+        save_vm_config(cfg)
+        created_hook, _ = sync_hook_files(configs)
+        print(f"{'Enabled' if enable else 'Disabled'} forwarding rules for '{vm_name}'.")
+
+        if args.no_apply:
+            print("Skipped live iptables changes (--no-apply).")
+        elif enable and vm_info is not None and vm_info.state == "running":
+            apply_live_vm_rules(cfg)
+            print(f"Applied live iptables rules for running VM '{vm_name}' (no VM reboot required).")
+        else:
+            remove_live_vm_rules(vm_name)
+            cleanup_live_empty_top_chains()
+            if enable:
+                state_s = vm_info.state if vm_info else "shut off"
+                print(f"VM '{vm_name}' is '{state_s}'; rules will activate automatically on next VM start.")
+            else:
+                print(f"Removed live iptables rules for '{vm_name}'.")
+
+        if created_hook:
+            print_first_hook_notice()
+    return 0
+
+
+def cmd_delete(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        require_root()
+    require_commands(["iptables"])
+    vm_name = validate_vm_name(args.vm)
+
+    with (contextlib.nullcontext() if args.dry_run else forward_lock()):
+        path = vm_config_path(vm_name)
+        if not path.is_file():
+            raise ForwardError(f"No forwarding rules configured for VM '{vm_name}' ({path})")
+        items = check_hook_paths()
+        fail_if_any(items)
+
+        if args.dry_run:
+            print(f"Dry run: would delete {path}, regenerate hooks, and remove live iptables chains for '{vm_name}'.")
+            return 0
+
+        if not args.yes:
+            if not sys.stdin.isatty():
+                raise ForwardError("Refusing to delete without --yes in non-interactive mode")
+            ans = input(f"Type VM name '{vm_name}' to delete its forwarding rules: ").strip()
+            if ans != vm_name:
+                raise ForwardError("Aborted: confirmation did not match VM name")
+
+        configs = load_all_configs()
+        configs.pop(vm_name, None)
+        path.unlink()
+        _, removed_hooks = sync_hook_files(configs)
+        print(f"Deleted forwarding config {path}")
+        if removed_hooks:
+            print("Removed managed libvirt hook scripts (no remaining enabled forwarding rules).")
+
+        if args.no_apply:
+            print("Skipped live iptables cleanup (--no-apply).")
+        else:
+            remove_live_vm_rules(vm_name)
+            cleanup_live_empty_top_chains()
+            print(f"Removed live iptables rules for '{vm_name}'.")
+    return 0
+
+
+def cmd_rebuild(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        require_root()
+    require_commands(["virsh", "iptables"])
+
+    with (contextlib.nullcontext() if args.dry_run else forward_lock()):
+        configs = load_all_configs()
+        items: List[CheckItem] = []
+        items.append(check_libvirt_version())
+        items.extend(check_hook_paths())
+
+        enabled_cfgs = {k: v for k, v in configs.items() if v.enabled}
+        vm_infos: Dict[str, Optional[VMDomainInfo]] = {}
+        net_cache: Dict[str, LibvirtNetworkInfo] = {}
+
+        if enabled_cfgs:
+            items.append(check_ip_forward())
+            items.extend(check_firewall_backend(expect_active_nat=True))
+
+        for vm_name, cfg in sorted(configs.items()):
+            info = inspect_vm_domain(vm_name)
+            vm_infos[vm_name] = info
+            if not cfg.enabled:
+                if info is None:
+                    items.append(
+                        CheckItem(
+                            f"vm_{vm_name}",
+                            "WARN",
+                            f"Disabled config for missing VM '{vm_name}'; consider 'kvm-vm-forward delete {vm_name}'",
+                        )
+                    )
+                continue
+            if info is None:
+                items.append(
+                    CheckItem(
+                        f"vm_{vm_name}",
+                        "FAIL",
+                        f"Enabled forward config references missing VM '{vm_name}'. "
+                        f"Run 'sudo kvm-vm-forward delete {vm_name}' or 'disable {vm_name}' first.",
+                    )
+                )
+                continue
+            if cfg.network not in net_cache:
+                try:
+                    net_cache[cfg.network] = inspect_libvirt_network(cfg.network)
+                    items.extend(validate_nat_network_info(net_cache[cfg.network]))
+                except ForwardError as exc:
+                    items.append(CheckItem(f"net_{cfg.network}", "FAIL", str(exc)))
+                    continue
+            net = net_cache[cfg.network]
+            matches = [m for n, m in info.nat_interfaces if n == cfg.network]
+            if not matches:
+                items.append(
+                    CheckItem(
+                        f"vm_{vm_name}",
+                        "FAIL",
+                        f"VM '{vm_name}' is not attached to libvirt network '{cfg.network}'",
+                    )
+                )
+                continue
+            if net.active and net.forward_mode == "nat":
+                if net.bridge and cfg.bridge != net.bridge:
+                    items.append(
+                        CheckItem(
+                            f"vm_{vm_name}",
+                            "FAIL",
+                            f"Config bridge '{cfg.bridge}' for '{vm_name}' does not match libvirt network "
+                            f"'{cfg.network}' bridge '{net.bridge}'",
+                        )
+                    )
+                    continue
+                _, ip_items = resolve_and_validate_guest_ip(info, net, matches[0], cfg.guest_ip)
+                items.extend(ip_items)
+                items.extend(validate_host_selectors(cfg.rules, net))
+                items.extend(check_rule_conflicts(cfg, configs))
+                items.extend(check_host_port_conflicts(cfg, net, force_host_port=args.force_host_port))
+
+        fail_if_any(items)
+        for item in items:
+            if item.status == "WARN":
+                print(f"[WARN] {item.name}: {item.message}")
+
+        if args.dry_run:
+            print(f"Dry run: would rebuild hooks for {len(enabled_cfgs)} enabled VM(s) (out of {len(configs)} total).")
+            return 0
+
+        created_hook, removed_hooks = sync_hook_files(configs)
+        if removed_hooks:
+            print("Removed managed libvirt hook scripts (no enabled forwarding rules).")
+        else:
+            print(f"Rebuilt libvirt hooks for {len(enabled_cfgs)} enabled VM(s).")
+
+        if args.no_apply:
+            print("Skipped live iptables reconciliation (--no-apply).")
+        else:
+            running_enabled: List[str] = []
+            for vm_name, cfg in sorted(configs.items()):
+                info = vm_infos.get(vm_name)
+                if cfg.enabled and info is not None and info.state == "running":
+                    apply_live_vm_rules(cfg)
+                    running_enabled.append(vm_name)
+                else:
+                    remove_live_vm_rules(vm_name)
+            pruned = prune_orphan_live_chains(running_enabled)
+            if running_enabled:
+                ensure_live_top_chains()
+            else:
+                cleanup_live_empty_top_chains()
+            print(f"Reconciled live iptables for {len(running_enabled)} running VM(s).")
+            if pruned:
+                print("Pruned orphan iptables chains: " + ", ".join(pruned))
+
+        if created_hook:
+            print_first_hook_notice()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Argument parser and entrypoint
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="kvm-vm-forward",
+        description=(
+            "Optional companion tool for NAT VM IPv4 port forwarding via libvirt "
+            "iptables hooks (/etc/libvirt/hooks/qemu.d/kvm-vm-forward)."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"kvm-vm-forward {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_check = sub.add_parser("check", help="Run host and optional VM preflight checks (read-only)")
+    p_check.add_argument("vm", nargs="?", help="Optional VM name to inspect")
+    p_check.add_argument("--network", help="Libvirt NAT network name (default: auto or 'default')")
+    p_check.add_argument("--guest-ip", help="Expected static guest IPv4 for unmanaged VMs")
+    p_check.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_set = sub.add_parser("set", help="Create or replace forwarding rules for a VM")
+    p_set.add_argument("vm", help="Target libvirt VM name")
+    p_set.add_argument(
+        "--rule",
+        action="append",
+        default=[],
+        help=(
+            "Forward rule spec: PROTO:HOST_PORT[:GUEST_PORT][,allow=...|,deny=...|,access=all"
+            "|,listen_ip=...|,interface=...|,comment=...] (repeatable; PROTO=tcp|udp|both)"
+        ),
+    )
+    p_set.add_argument("--file", help="YAML file containing rule definitions for this VM")
+    p_set.add_argument("--network", help="Libvirt NAT network name (auto-detected from VM XML)")
+    p_set.add_argument("--guest-ip", help="Static guest IPv4 (verified against subnet and DHCP pool)")
+    p_set.add_argument("--listen-ip", help="Default host IPv4 address to bind DNAT rules to")
+    p_set.add_argument("--interface", help="Default host ingress interface (e.g. eth0)")
+    p_set.add_argument("--allow", action="append", default=[], help="Default allowed source IP/CIDR/range (repeatable)")
+    p_set.add_argument("--deny", action="append", default=[], help="Default denied source IP/CIDR/range (repeatable)")
+    p_set.add_argument("--disabled", action="store_true", help="Save rules in disabled state")
+    p_set.add_argument("--no-apply", action="store_true", help="Write config and hooks without changing live iptables")
+    p_set.add_argument("--dry-run", action="store_true", help="Validate and preview without writing or applying")
+    p_set.add_argument("--force-host-port", action="store_true", help="Allow forwarding a port with a host listener")
+
+    p_list = sub.add_parser("list", help="List configured forwarding rules")
+    p_list.add_argument("vm", nargs="?", help="Optional VM name filter")
+    grp = p_list.add_mutually_exclusive_group()
+    grp.add_argument("--all", action="store_true", help="Show all rules (default)")
+    grp.add_argument("--enabled", action="store_true", help="Show only enabled VMs")
+    grp.add_argument("--disabled", action="store_true", help="Show only disabled VMs")
+    p_list.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_show = sub.add_parser("show", help="Show effective YAML config and iptables rules for one VM")
+    p_show.add_argument("vm", help="Target VM name")
+    p_show.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_status = sub.add_parser("status", help="Inspect hook and live iptables drift for configured VMs")
+    p_status.add_argument("vm", nargs="?", help="Optional VM name filter")
+    p_status.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_enable = sub.add_parser("enable", help="Enable forwarding rules for a VM")
+    p_enable.add_argument("vm", help="Target VM name")
+    p_enable.add_argument("--no-apply", action="store_true", help="Update config and hooks without changing live iptables")
+    p_enable.add_argument("--dry-run", action="store_true", help="Validate without modifying files or iptables")
+    p_enable.add_argument("--force-host-port", action="store_true", help="Allow forwarding a port with a host listener")
+
+    p_disable = sub.add_parser("disable", help="Disable forwarding rules for a VM (keeps config file)")
+    p_disable.add_argument("vm", help="Target VM name")
+    p_disable.add_argument("--no-apply", action="store_true", help="Update config and hooks without changing live iptables")
+    p_disable.add_argument("--dry-run", action="store_true", help="Validate without modifying files or iptables")
+
+    p_delete = sub.add_parser("delete", help="Delete forwarding rules for a VM")
+    p_delete.add_argument("vm", help="Target VM name")
+    p_delete.add_argument("--yes", action="store_true", help="Skip confirmation prompt")
+    p_delete.add_argument("--no-apply", action="store_true", help="Remove config and hooks without changing live iptables")
+    p_delete.add_argument("--dry-run", action="store_true", help="Preview deletion without modifying anything")
+
+    p_rebuild = sub.add_parser("rebuild", help="Regenerate libvirt hooks from /etc/kvm-vm/forwards and sync iptables")
+    p_rebuild.add_argument("--no-apply", action="store_true", help="Regenerate hooks without changing live iptables")
+    p_rebuild.add_argument("--dry-run", action="store_true", help="Validate all configs without modifying anything")
+    p_rebuild.add_argument("--force-host-port", action="store_true", help="Allow forwarding a port with a host listener")
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "check":
+            return cmd_check(args)
+        if args.command == "set":
+            return cmd_set(args)
+        if args.command == "list":
+            return cmd_list(args)
+        if args.command == "show":
+            return cmd_show(args)
+        if args.command == "status":
+            return cmd_status(args)
+        if args.command == "enable":
+            return cmd_toggle(args, enable=True)
+        if args.command == "disable":
+            return cmd_toggle(args, enable=False)
+        if args.command == "delete":
+            return cmd_delete(args)
+        if args.command == "rebuild":
+            return cmd_rebuild(args)
+        raise ForwardError(f"Unknown command: {args.command}")
+    except ForwardError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
