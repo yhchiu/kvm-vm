@@ -4,6 +4,7 @@ set -eu
 PREFIX="${PREFIX:-/usr/local}"
 DEST="${DEST:-$PREFIX/sbin/kvm-vm}"
 DEF_DIR="${KVM_VM_DEF_DIR:-/etc/kvm-vm/definitions}"
+FORWARD_DIR="${KVM_VM_FORWARD_DIR:-/etc/kvm-vm/forwards}"
 TEMPLATE_DIR="${KVM_VM_TEMPLATE_DIR:-/etc/kvm-vm/templates}"
 BUILTIN_TEMPLATE_DIR="${KVM_VM_BUILTIN_TEMPLATE_DIR:-$PREFIX/share/kvm-vm/templates}"
 SOURCE_DIR="$(dirname "$0")"
@@ -21,6 +22,11 @@ if [ -f "$BRIDGE_SRC" ]; then
 fi
 CHECK_DEST="${CHECK_DEST:-$PREFIX/sbin/kvm-vm-check}"
 install -Dm0755 "$SOURCE_DIR/tools/kvm-vm-check" "$CHECK_DEST"
+FORWARD_SRC="$SOURCE_DIR/tools/kvm-vm-forward"
+FORWARD_DEST="${FORWARD_DEST:-$PREFIX/sbin/kvm-vm-forward}"
+if [ -f "$FORWARD_SRC" ]; then
+  install -Dm0755 "$FORWARD_SRC" "$FORWARD_DEST"
+fi
 # Reject untrusted template directories (including existing ancestors) before
 # creating or updating vendor files. These paths are used later by a root CLI.
 check_template_directory() {
@@ -63,6 +69,7 @@ if [ "$TEMPLATE_DIR" = "$BUILTIN_TEMPLATE_DIR" ] || [ "$DEF_DIR" = "$BUILTIN_TEM
   exit 1
 fi
 install -d -m0755 "$DEF_DIR"
+install -d -m0755 "$FORWARD_DIR"
 # Preserve existing local directory metadata and all administrator templates.
 if [ ! -d "$TEMPLATE_DIR" ]; then
   install -d -m0755 "$TEMPLATE_DIR"
@@ -104,9 +111,15 @@ echo "Built-in templates: $BUILTIN_TEMPLATE_DIR"
 echo "Local templates: $TEMPLATE_DIR"
 if [ -f "$BRIDGE_SRC" ]; then
   echo "Installed: $BRIDGE_DEST"
-  echo "Run: kvm-vm --help"
+fi
+if [ -f "$FORWARD_SRC" ]; then
+  echo "Installed: $FORWARD_DEST"
+fi
+echo "Run: kvm-vm --help"
+if [ -f "$BRIDGE_SRC" ]; then
   echo "Run: kvm-vm-bridge --help"
-else
-  echo "Run: kvm-vm --help"
 fi
 echo "Run: kvm-vm-check --help"
+if [ -f "$FORWARD_SRC" ]; then
+  echo "Run: kvm-vm-forward --help"
+fi
