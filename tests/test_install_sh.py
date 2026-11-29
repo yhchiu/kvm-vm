@@ -33,6 +33,7 @@ def installer(tmp_path, request):
     bridge.touch()
     shutil.copy2(ROOT / "tools/kvm-vm-check", source / "tools/kvm-vm-check")
     shutil.copy2(ROOT / "tools/kvm-vm-forward", source / "tools/kvm-vm-forward")
+    shutil.copy2(ROOT / "tools/kvm-vm-nat-ip", source / "tools/kvm-vm-nat-ip")
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     (bin_dir / 'dirname').symlink_to(dirname)
@@ -65,7 +66,8 @@ def installer(tmp_path, request):
                'TEST_UID': uid, 'INSTALL_STATUS': install_status,
                'RESTORECON_STATUS': restorecon_status, 'TEST_ROOT': str(tmp_path),
                'REAL_INSTALL': real_install, 'REAL_STAT': real_stat}
-        for name in ('PREFIX', 'DEST', 'BRIDGE_DEST', 'CHECK_DEST', 'FORWARD_DEST', 'EUID', 'BASH_ENV', 'ENV',
+        for name in ('PREFIX', 'DEST', 'BRIDGE_DEST', 'CHECK_DEST', 'FORWARD_DEST', 'NAT_IP_DEST',
+                     'EUID', 'BASH_ENV', 'ENV',
                      'KVM_VM_DEF_DIR', 'KVM_VM_FORWARD_DIR', 'KVM_VM_TEMPLATE_DIR',
                      'KVM_VM_BUILTIN_TEMPLATE_DIR'):
             env.pop(name, None)
@@ -91,6 +93,7 @@ def test_default_install(installer):
         'install', '-Dm0755', str(bridge), '/usr/local/sbin/kvm-vm-bridge',
         'install', '-Dm0755', str(source / 'tools/kvm-vm-check'), '/usr/local/sbin/kvm-vm-check',
         'install', '-Dm0755', str(source / 'tools/kvm-vm-forward'), '/usr/local/sbin/kvm-vm-forward',
+        'install', '-Dm0755', str(source / 'tools/kvm-vm-nat-ip'), '/usr/local/sbin/kvm-vm-nat-ip',
         *[arg for directory in ('definitions', 'forwards', 'local', 'builtin')
           for arg in ('install', '-d', '-m0755', str(source.parent / directory))],
         *[arg for file in sorted((source / 'examples').glob('*.yaml'))
@@ -101,8 +104,10 @@ def test_default_install(installer):
     assert 'Installed: /usr/local/sbin/kvm-vm-bridge' in result.stdout
     assert 'Installed: /usr/local/sbin/kvm-vm-check' in result.stdout
     assert 'Installed: /usr/local/sbin/kvm-vm-forward' in result.stdout
+    assert 'Installed: /usr/local/sbin/kvm-vm-nat-ip' in result.stdout
     assert 'Run: kvm-vm-check --help' in result.stdout
     assert 'Run: kvm-vm-forward --help' in result.stdout
+    assert 'Run: kvm-vm-nat-ip --help' in result.stdout
     assert sorted(p.name for p in (source.parent / 'builtin').iterdir()) == sorted(p.name for p in (source / 'examples').glob('*.yaml'))
 
 
@@ -110,12 +115,13 @@ def test_custom_paths_and_optional_bridge(installer):
     run, source, bridge, bin_dir = installer
     result, calls = run(PREFIX='/opt/custom prefix', DEST='/opt/custom destination',
                         BRIDGE_DEST='/opt/custom bridge', CHECK_DEST='/opt/custom check',
-                        FORWARD_DEST='/opt/custom forward')
+                        FORWARD_DEST='/opt/custom forward', NAT_IP_DEST='/opt/custom nat-ip')
     assert result.returncode == 0, result.stderr
-    assert calls[:16] == ['install', '-Dm0755', str(source / 'kvm-vm'), '/opt/custom destination',
+    assert calls[:20] == ['install', '-Dm0755', str(source / 'kvm-vm'), '/opt/custom destination',
                           'install', '-Dm0755', str(bridge), '/opt/custom bridge',
                           'install', '-Dm0755', str(source / 'tools/kvm-vm-check'), '/opt/custom check',
-                          'install', '-Dm0755', str(source / 'tools/kvm-vm-forward'), '/opt/custom forward']
+                          'install', '-Dm0755', str(source / 'tools/kvm-vm-forward'), '/opt/custom forward',
+                          'install', '-Dm0755', str(source / 'tools/kvm-vm-nat-ip'), '/opt/custom nat-ip']
     bridge.unlink()
     (bin_dir / 'restorecon').unlink()
     result, calls = run(PREFIX='/opt/custom prefix')
@@ -125,6 +131,8 @@ def test_custom_paths_and_optional_bridge(installer):
                           '/opt/custom prefix/sbin/kvm-vm-check']
     assert calls[8:12] == ['install', '-Dm0755', str(source / 'tools/kvm-vm-forward'),
                            '/opt/custom prefix/sbin/kvm-vm-forward']
+    assert calls[12:16] == ['install', '-Dm0755', str(source / 'tools/kvm-vm-nat-ip'),
+                            '/opt/custom prefix/sbin/kvm-vm-nat-ip']
     assert str(bridge) not in calls and 'restorecon' not in calls
     assert 'kvm-vm-bridge' not in result.stdout
 
@@ -181,6 +189,12 @@ def test_prefix_chooses_vendor_dir(installer):
     result = subprocess.run([str(forward), '--help'], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert 'usage: kvm-vm-forward' in result.stdout
+    nat_ip = prefix / 'sbin/kvm-vm-nat-ip'
+    assert nat_ip.read_bytes() == (source / 'tools/kvm-vm-nat-ip').read_bytes()
+    assert nat_ip.stat().st_mode & 0o777 == 0o755
+    result = subprocess.run([str(nat_ip), '--help'], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert 'usage: kvm-vm-nat-ip' in result.stdout
 
 
 def test_reject_unsafe_template_directories(installer):
