@@ -1,0 +1,1153 @@
+#!/usr/bin/env python3
+"""kvm-vm-nat-ip: toggle libvirt NAT VMs between dynamic and fixed IPv4 addresses.
+
+Uses libvirt DHCP host reservations (`virsh net-update ... ip-dhcp-host
+--live --config`) so guests keep DHCP enabled and neither guest OS network
+files nor /etc/kvm-vm/definitions/*.yaml need manual editing.
+
+Cross-checks /etc/kvm-vm/forwards/ to prevent breaking active NAT port
+forwarding rules. Never starts, stops, or reboots VMs automatically.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+
+try:
+    import yaml
+except ImportError:
+    print("ERROR: PyYAML is required (apt install python3-yaml / dnf install python3-pyyaml)", file=sys.stderr)
+    sys.exit(2)
+
+VERSION = "1.0.0"
+
+VM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+MAC_RE = re.compile(r"^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$")
+NET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,63}$")
+
+
+class NatIpError(RuntimeError):
+    """Expected validation, preflight, or operational error."""
+
+
+# ---------------------------------------------------------------------------
+# Environment paths & helpers
+# ---------------------------------------------------------------------------
+
+def libvirt_uri() -> str:
+    return os.environ.get("KVM_VM_LIBVIRT_URI", "qemu:///system")
+
+
+def def_dir() -> Path:
+    return Path(os.environ.get("KVM_VM_DEF_DIR", "/etc/kvm-vm/definitions"))
+
+
+def forward_dir() -> Path:
+    return Path(os.environ.get("KVM_VM_FORWARD_DIR", "/etc/kvm-vm/forwards"))
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("KVM_VM_STATE_DIR", "/var/lib/kvm-vm/state"))
+
+
+def run(cmd: Sequence[str], *, check: bool = False, timeout: int = 30) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    proc = subprocess.run(
+        list(cmd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+        timeout=timeout,
+        env=env,
+    )
+    if check and proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise NatIpError(f"Command failed ({' '.join(cmd)}): {detail}")
+    return proc
+
+
+def require_root() -> None:
+    if os.environ.get("KVM_VM_NAT_IP_SKIP_ROOT_CHECK") == "1":
+        return
+    if os.geteuid() != 0:
+        raise NatIpError("kvm-vm-nat-ip must run as root for this command (use sudo)")
+
+
+def require_commands(names: Sequence[str]) -> None:
+    missing = [n for n in names if shutil.which(n) is None]
+    if missing:
+        raise NatIpError("Missing required command(s): " + ", ".join(missing))
+
+
+@contextlib.contextmanager
+def nat_ip_lock() -> Iterator[None]:
+    sdir = state_dir()
+    try:
+        sdir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise NatIpError(f"Cannot create state directory {sdir}: {exc}") from exc
+    lock_path = sdir / ".nat-ip-lock"
+    try:
+        fh = lock_path.open("a+", encoding="utf-8")
+    except OSError as exc:
+        raise NatIpError(f"Cannot open lock file {lock_path}: {exc}") from exc
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise NatIpError(f"Another kvm-vm-nat-ip operation is in progress ({lock_path})") from exc
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def validate_vm_name(name: str) -> str:
+    if not isinstance(name, str) or not VM_NAME_RE.fullmatch(name):
+        raise NatIpError(
+            f"Invalid VM name '{name}': must start with an alphanumeric character and "
+            "contain only letters, digits, '.', '_' or '-' (max 63 characters)"
+        )
+    return name
+
+
+def validate_network_name(name: str) -> str:
+    if not isinstance(name, str) or not NET_NAME_RE.fullmatch(name):
+        raise NatIpError(f"Invalid libvirt network name '{name}'")
+    return name
+
+
+def validate_mac(mac: str) -> str:
+    norm = str(mac).strip().lower()
+    if not MAC_RE.fullmatch(norm):
+        raise NatIpError(f"Invalid MAC address '{mac}'")
+    return norm
+
+
+def parse_ipv4(raw: str, *, field_name: str = "IP address") -> ipaddress.IPv4Address:
+    text = str(raw).strip()
+    if "/" in text:
+        raise NatIpError(f"Invalid {field_name} '{raw}': provide a plain IPv4 address without prefix length")
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError as exc:
+        raise NatIpError(f"Invalid {field_name} '{raw}': {exc}") from exc
+    if not isinstance(addr, ipaddress.IPv4Address):
+        raise NatIpError(f"Invalid {field_name} '{raw}': IPv6 is not supported (IPv4 NAT only)")
+    return addr
+
+
+# ---------------------------------------------------------------------------
+# Data models and libvirt / kvm-vm inspection
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DhcpHostEntry:
+    mac: str
+    ip: ipaddress.IPv4Address
+    name: Optional[str] = None
+
+    def to_host_xml(self) -> str:
+        mac = validate_mac(self.mac)
+        ip_s = str(self.ip)
+        if self.name:
+            name = validate_vm_name(self.name)
+            return f"<host mac='{mac}' name='{name}' ip='{ip_s}'/>"
+        return f"<host mac='{mac}' ip='{ip_s}'/>"
+
+
+@dataclass
+class NatNetworkInfo:
+    name: str
+    active: bool
+    forward_mode: Optional[str]
+    bridge: Optional[str]
+    subnet: Optional[ipaddress.IPv4Network]
+    gateway: Optional[ipaddress.IPv4Address]
+    has_dhcp: bool
+    ipv4_parent_index: int
+    ip_block_count: int
+    dhcp_ranges: List[Tuple[ipaddress.IPv4Address, ipaddress.IPv4Address]]
+    dhcp_hosts: List[DhcpHostEntry]
+
+    def host_by_mac(self, mac: str) -> Optional[DhcpHostEntry]:
+        m = mac.lower()
+        for h in self.dhcp_hosts:
+            if h.mac == m:
+                return h
+        return None
+
+    def host_by_ip(self, addr: ipaddress.IPv4Address) -> Optional[DhcpHostEntry]:
+        for h in self.dhcp_hosts:
+            if h.ip == addr:
+                return h
+        return None
+
+    def hosts_by_name(self, name: str) -> List[DhcpHostEntry]:
+        return [h for h in self.dhcp_hosts if h.name == name]
+
+    def ip_in_dhcp_range(self, addr: ipaddress.IPv4Address) -> bool:
+        return any(int(s) <= int(addr) <= int(e) for s, e in self.dhcp_ranges)
+
+
+@dataclass
+class VMDomainInfo:
+    name: str
+    state: str
+    nat_interfaces: List[Tuple[str, str]]  # [(network_name, mac_lower), ...]
+
+
+@dataclass
+class ForwardConfigSummary:
+    vm: str
+    enabled: bool
+    network: str
+    guest_ip: str
+    path: Path
+
+
+@dataclass
+class CheckItem:
+    name: str
+    status: str  # OK | WARN | FAIL | INFO
+    message: str
+
+    def to_dict(self) -> Dict[str, str]:
+        return {"name": self.name, "status": self.status, "message": self.message}
+
+
+def list_all_network_names() -> List[str]:
+    proc = run(["virsh", "-c", libvirt_uri(), "net-list", "--all", "--name"])
+    if proc.returncode != 0:
+        raise NatIpError(f"Could not list libvirt networks: {proc.stderr.strip()}")
+    return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+def inspect_network(network_name: str) -> NatNetworkInfo:
+    validate_network_name(network_name)
+    uri = libvirt_uri()
+    info = run(["virsh", "-c", uri, "net-info", network_name])
+    if info.returncode != 0:
+        raise NatIpError(f"Libvirt network '{network_name}' not found: {info.stderr.strip()}")
+    kv: Dict[str, str] = {}
+    for line in info.stdout.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            kv[k.strip().lower()] = v.strip().lower()
+    active = kv.get("active") == "yes"
+
+    xml_proc = run(["virsh", "-c", uri, "net-dumpxml", network_name])
+    if xml_proc.returncode != 0:
+        raise NatIpError(f"Could not read XML for libvirt network '{network_name}': {xml_proc.stderr.strip()}")
+    try:
+        root = ET.fromstring(xml_proc.stdout)
+    except ET.ParseError as exc:
+        raise NatIpError(f"Invalid XML for libvirt network '{network_name}': {exc}") from exc
+
+    fwd = root.find("forward")
+    forward_mode = fwd.attrib.get("mode", "nat").lower() if fwd is not None else None
+    bridge_el = root.find("bridge")
+    bridge = bridge_el.attrib.get("name") if bridge_el is not None else None
+
+    ip_elements = root.findall("ip")
+    subnet: Optional[ipaddress.IPv4Network] = None
+    gateway: Optional[ipaddress.IPv4Address] = None
+    has_dhcp = False
+    ipv4_parent_index = 0
+    dhcp_ranges: List[Tuple[ipaddress.IPv4Address, ipaddress.IPv4Address]] = []
+    dhcp_hosts: List[DhcpHostEntry] = []
+
+    for idx, ip_el in enumerate(ip_elements):
+        family = ip_el.attrib.get("family", "ipv4").lower()
+        if family != "ipv4":
+            continue
+        addr_str = ip_el.attrib.get("address")
+        if not addr_str:
+            continue
+        ipv4_parent_index = idx
+        gateway = ipaddress.IPv4Address(addr_str)
+        prefix = ip_el.attrib.get("prefix")
+        mask = ip_el.attrib.get("netmask")
+        if prefix:
+            subnet = ipaddress.IPv4Interface(f"{addr_str}/{prefix}").network
+        elif mask:
+            subnet = ipaddress.IPv4Interface(f"{addr_str}/{mask}").network
+        dhcp = ip_el.find("dhcp")
+        if dhcp is not None:
+            has_dhcp = True
+            for r_el in dhcp.findall("range"):
+                s = r_el.attrib.get("start")
+                e = r_el.attrib.get("end")
+                if s and e:
+                    dhcp_ranges.append((ipaddress.IPv4Address(s), ipaddress.IPv4Address(e)))
+            for h_el in dhcp.findall("host"):
+                mac = h_el.attrib.get("mac")
+                hip = h_el.attrib.get("ip")
+                hname = h_el.attrib.get("name")
+                if mac and hip:
+                    dhcp_hosts.append(
+                        DhcpHostEntry(
+                            mac=mac.strip().lower(),
+                            ip=ipaddress.IPv4Address(hip.strip()),
+                            name=hname.strip() if hname else None,
+                        )
+                    )
+        break
+
+    return NatNetworkInfo(
+        name=network_name,
+        active=active,
+        forward_mode=forward_mode,
+        bridge=bridge,
+        subnet=subnet,
+        gateway=gateway,
+        has_dhcp=has_dhcp,
+        ipv4_parent_index=ipv4_parent_index,
+        ip_block_count=len(ip_elements),
+        dhcp_ranges=dhcp_ranges,
+        dhcp_hosts=dhcp_hosts,
+    )
+
+
+def require_usable_nat_network(net: NatNetworkInfo) -> None:
+    if not net.active:
+        raise NatIpError(
+            f"Libvirt network '{net.name}' is not active. Start it with: "
+            f"sudo virsh net-start {net.name} && sudo virsh net-autostart {net.name}"
+        )
+    if net.forward_mode != "nat":
+        mode_s = net.forward_mode or "isolated"
+        raise NatIpError(
+            f"Libvirt network '{net.name}' uses forward mode '{mode_s}', not 'nat'. "
+            "kvm-vm-nat-ip manages libvirt NAT networks only."
+        )
+    if not net.subnet or not net.gateway:
+        raise NatIpError(f"Libvirt NAT network '{net.name}' is missing IPv4 subnet configuration")
+    if not net.has_dhcp:
+        raise NatIpError(
+            f"Libvirt NAT network '{net.name}' does not have an IPv4 <dhcp> section; "
+            "cannot manage DHCP host reservations."
+        )
+
+
+def list_all_vm_names() -> List[str]:
+    proc = run(["virsh", "-c", libvirt_uri(), "list", "--all", "--name"])
+    if proc.returncode != 0:
+        raise NatIpError(f"Could not list libvirt VMs: {proc.stderr.strip()}")
+    return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+def inspect_vm(vm_name: str) -> Optional[VMDomainInfo]:
+    uri = libvirt_uri()
+    st = run(["virsh", "-c", uri, "domstate", vm_name])
+    if st.returncode != 0:
+        return None
+    state = st.stdout.strip().lower()
+    xml_proc = run(["virsh", "-c", uri, "dumpxml", vm_name, "--inactive"])
+    if xml_proc.returncode != 0:
+        xml_proc = run(["virsh", "-c", uri, "dumpxml", vm_name])
+    if xml_proc.returncode != 0:
+        raise NatIpError(f"Could not inspect domain XML for VM '{vm_name}': {xml_proc.stderr.strip()}")
+    try:
+        root = ET.fromstring(xml_proc.stdout)
+    except ET.ParseError as exc:
+        raise NatIpError(f"Invalid domain XML for VM '{vm_name}': {exc}") from exc
+
+    nat_ifaces: List[Tuple[str, str]] = []
+    devices = root.find("devices")
+    if devices is not None:
+        for iface in devices.findall("interface"):
+            if iface.attrib.get("type") != "network":
+                continue
+            src = iface.find("source")
+            mac_el = iface.find("mac")
+            if src is not None and src.attrib.get("network"):
+                mac = mac_el.attrib.get("address", "").strip().lower() if mac_el is not None else ""
+                nat_ifaces.append((src.attrib["network"], mac))
+    return VMDomainInfo(name=vm_name, state=state, nat_interfaces=nat_ifaces)
+
+
+def list_dhcp_leases(network_name: str) -> Dict[str, str]:
+    """Return {mac_lower: ipv4_str} from virsh net-dhcp-leases."""
+    proc = run(["virsh", "-c", libvirt_uri(), "net-dhcp-leases", network_name])
+    if proc.returncode != 0:
+        return {}
+    leases: Dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        m = re.search(r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\s+ipv4\s+(\d+\.\d+\.\d+\.\d+)(?:/\d+)?", line)
+        if m:
+            leases[m.group(1).lower()] = m.group(2)
+    return leases
+
+
+def load_kvm_vm_ipv4_config(vm_name: str) -> Tuple[Optional[str], Optional[str]]:
+    """Return (method, static_ipv4_without_prefix) from /etc/kvm-vm/definitions/<vm>.yaml."""
+    path = def_dir() / f"{vm_name}.yaml"
+    if not path.is_file():
+        return None, None
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None, None
+    if not isinstance(raw, dict):
+        return None, None
+    net_cfg = raw.get("network")
+    if not isinstance(net_cfg, dict):
+        return None, None
+    ipv4 = net_cfg.get("ipv4")
+    if not isinstance(ipv4, dict):
+        return None, None
+    method = str(ipv4.get("method", "")).strip().lower() or None
+    static_ip: Optional[str] = None
+    if method == "static" and ipv4.get("address"):
+        try:
+            static_ip = str(ipaddress.IPv4Interface(str(ipv4["address"])).ip)
+        except ValueError:
+            static_ip = None
+    return method, static_ip
+
+
+def load_forward_summaries() -> Dict[str, ForwardConfigSummary]:
+    """Read /etc/kvm-vm/forwards/*.yaml (read-only) for cross-tool safety checks."""
+    fdir = forward_dir()
+    out: Dict[str, ForwardConfigSummary] = {}
+    if not fdir.is_dir():
+        return out
+    for path in sorted(fdir.glob("*.yaml")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        vm = raw.get("vm")
+        net = raw.get("network")
+        gip = raw.get("guest_ip")
+        enabled = raw.get("enabled", True)
+        if isinstance(vm, str) and isinstance(net, str) and isinstance(gip, str) and isinstance(enabled, bool):
+            out[vm] = ForwardConfigSummary(vm=vm, enabled=enabled, network=net, guest_ip=gip, path=path)
+    return out
+
+
+def resolve_vm_nat_interface(vm_info: VMDomainInfo, requested_net: Optional[str]) -> Tuple[str, str]:
+    if not vm_info.nat_interfaces:
+        raise NatIpError(
+            f"VM '{vm_info.name}' is not attached to any libvirt virtual network "
+            "(bridge and Macvtap VMs are outside kvm-vm-nat-ip scope)"
+        )
+    if requested_net:
+        matches = [(n, m) for n, m in vm_info.nat_interfaces if n == requested_net]
+        if not matches:
+            raise NatIpError(f"VM '{vm_info.name}' is not attached to libvirt network '{requested_net}'")
+        net_name, mac = matches[0]
+    elif len(vm_info.nat_interfaces) == 1:
+        net_name, mac = vm_info.nat_interfaces[0]
+    else:
+        nets = ", ".join(n for n, _ in vm_info.nat_interfaces)
+        raise NatIpError(f"VM '{vm_info.name}' has multiple libvirt networks ({nets}); pass --network")
+    if not mac:
+        raise NatIpError(f"VM '{vm_info.name}' interface on '{net_name}' has no MAC address in domain XML")
+    return net_name, validate_mac(mac)
+
+
+def build_net_update_cmd(net: NatNetworkInfo, action: str, host_xml: str) -> List[str]:
+    cmd = [
+        "virsh", "-c", libvirt_uri(),
+        "net-update", net.name, action, "ip-dhcp-host", host_xml,
+        "--live", "--config",
+    ]
+    if net.ip_block_count > 1:
+        cmd.extend(["--parent-index", str(net.ipv4_parent_index)])
+    return cmd
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_pin(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        require_root()
+    require_commands(["virsh"])
+    vm_name = validate_vm_name(args.vm)
+
+    with (contextlib.nullcontext() if args.dry_run else nat_ip_lock()):
+        vm_info = inspect_vm(vm_name)
+        if vm_info is None:
+            raise NatIpError(f"VM '{vm_name}' not found in libvirt")
+        net_name, vm_mac = resolve_vm_nat_interface(vm_info, args.network)
+        net = inspect_network(net_name)
+        require_usable_nat_network(net)
+        assert net.subnet is not None and net.gateway is not None
+
+        leases = list_dhcp_leases(net.name)
+        live_lease = leases.get(vm_mac)
+
+        if args.from_lease:
+            if not live_lease:
+                raise NatIpError(
+                    f"VM '{vm_name}' ({vm_mac}) has no active IPv4 DHCP lease on '{net.name}'. "
+                    "Start the VM so it obtains a lease, or specify an explicit address with --ip <IP>."
+                )
+            target_ip = parse_ipv4(live_lease, field_name="lease IP")
+        else:
+            target_ip = parse_ipv4(args.ip, field_name="--ip")
+
+        # Validate subnet membership and reserved addresses
+        if target_ip not in net.subnet:
+            raise NatIpError(f"IP {target_ip} is outside NAT network '{net.name}' subnet {net.subnet}")
+        if target_ip in {net.gateway, net.subnet.network_address, net.subnet.broadcast_address}:
+            raise NatIpError(
+                f"IP {target_ip} cannot be the NAT gateway ({net.gateway}), network, or broadcast address"
+            )
+
+        # Check kvm-vm definition compatibility
+        def_method, def_static_ip = load_kvm_vm_ipv4_config(vm_name)
+        warnings: List[str] = []
+        if def_method == "disabled":
+            raise NatIpError(f"VM '{vm_name}' has IPv4 disabled in {def_dir() / (vm_name + '.yaml')}")
+        if def_method == "static":
+            if def_static_ip and def_static_ip != str(target_ip):
+                raise NatIpError(
+                    f"VM '{vm_name}' uses guest-side static IP {def_static_ip} in "
+                    f"{def_dir() / (vm_name + '.yaml')}; pinning DHCP reservation to {target_ip} would conflict."
+                )
+            warnings.append(
+                f"VM '{vm_name}' uses guest-side static IP in {def_dir() / (vm_name + '.yaml')}; "
+                "DHCP reservation is redundant unless the guest is switched to DHCP."
+            )
+
+        # Check conflicts with other DHCP host reservations
+        existing_for_mac = net.host_by_mac(vm_mac)
+        existing_for_ip = net.host_by_ip(target_ip)
+        if existing_for_ip is not None and existing_for_ip.mac != vm_mac:
+            owner = existing_for_ip.name or existing_for_ip.mac
+            raise NatIpError(
+                f"IP {target_ip} is already reserved on '{net.name}' for '{owner}' ({existing_for_ip.mac})"
+            )
+        for same_name in net.hosts_by_name(vm_name):
+            if same_name.mac != vm_mac:
+                raise NatIpError(
+                    f"Hostname '{vm_name}' already has a DHCP reservation on '{net.name}' for a "
+                    f"different MAC ({same_name.mac} -> {same_name.ip}). Remove or reconcile it first."
+                )
+
+        # Check conflicts with live leases held by OTHER MACs
+        for lease_mac, lease_ip in leases.items():
+            if lease_mac != vm_mac and lease_ip == str(target_ip):
+                msg = f"IP {target_ip} is currently leased on '{net.name}' to another MAC ({lease_mac})"
+                if args.force:
+                    warnings.append(f"{msg} (overridden with --force)")
+                else:
+                    raise NatIpError(f"{msg}. Choose another IP or pass --force.")
+
+        # Cross-tool checks against /etc/kvm-vm/forwards/*.yaml
+        forwards = load_forward_summaries()
+        for fvm, fsum in forwards.items():
+            if fvm != vm_name and fsum.network == net.name and fsum.guest_ip == str(target_ip):
+                raise NatIpError(
+                    f"IP {target_ip} is already configured as guest_ip for VM '{fvm}' in {fsum.path}"
+                )
+
+        if existing_for_mac is not None and existing_for_mac.ip == target_ip and existing_for_mac.name == vm_name:
+            for w in warnings:
+                print(f"[WARN] {w}")
+            print(f"VM '{vm_name}' ({vm_mac}) is already pinned to {target_ip} on '{net.name}'; no changes needed.")
+            return 0
+
+        if existing_for_mac is not None and existing_for_mac.ip != target_ip:
+            my_fwd = forwards.get(vm_name)
+            if my_fwd and my_fwd.network == net.name and my_fwd.guest_ip != str(target_ip):
+                if my_fwd.enabled:
+                    msg = (
+                        f"VM '{vm_name}' has active port-forwarding rules in {my_fwd.path} targeting "
+                        f"{my_fwd.guest_ip}; changing its fixed IP to {target_ip} would break forwarding"
+                    )
+                    if args.force:
+                        warnings.append(f"{msg} (overridden with --force; re-run 'sudo kvm-vm-forward set {vm_name} ...' afterward)")
+                    else:
+                        raise NatIpError(
+                            f"{msg}. Run 'sudo kvm-vm-forward disable {vm_name}' first, or pass --force."
+                        )
+                else:
+                    warnings.append(
+                        f"Disabled forwarding config {my_fwd.path} still references {my_fwd.guest_ip}; "
+                        "update it before re-enabling."
+                    )
+
+        action = "modify" if existing_for_mac is not None else "add"
+        entry = DhcpHostEntry(mac=vm_mac, ip=target_ip, name=vm_name)
+        host_xml = entry.to_host_xml()
+        cmd = build_net_update_cmd(net, action, host_xml)
+
+        for w in warnings:
+            print(f"[WARN] {w}")
+
+        if args.dry_run:
+            print(f"Dry run: would {action} DHCP host reservation on '{net.name}':")
+            print(f"  {host_xml}")
+            print(f"  Command: {' '.join(cmd)}")
+            return 0
+
+        run(cmd, check=True)
+        verb = "Updated" if action == "modify" else "Pinned"
+        print(f"{verb} VM '{vm_name}' ({vm_mac}) -> {target_ip} on NAT network '{net.name}'.")
+        if net.ip_in_dhcp_range(target_ip):
+            print(
+                f"Note: {target_ip} lies inside the DHCP dynamic range; dnsmasq automatically "
+                "withholds reserved addresses from other guests."
+            )
+
+        if vm_info.state == "running":
+            if live_lease == str(target_ip):
+                print(
+                    f"VM '{vm_name}' is already running with {target_ip}; "
+                    "no DHCP renewal or VM reboot is needed."
+                )
+            else:
+                cur = live_lease or "unknown"
+                print(
+                    f"NOTICE: VM '{vm_name}' is currently running (current lease: {cur}).\n"
+                    f"  The reservation for {target_ip} is active in dnsmasq, but the guest will keep "
+                    "its old IP until DHCP is renewed inside the guest or you manually reboot the VM.\n"
+                    "  (kvm-vm-nat-ip does not reboot VMs automatically.)"
+                )
+        else:
+            print(
+                f"VM '{vm_name}' is currently '{vm_info.state}'; it will receive {target_ip} "
+                "automatically on next start (kvm-vm-nat-ip does not start VMs)."
+            )
+    return 0
+
+
+def cmd_unpin(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        require_root()
+    require_commands(["virsh"])
+    vm_name = validate_vm_name(args.vm)
+
+    with (contextlib.nullcontext() if args.dry_run else nat_ip_lock()):
+        vm_info = inspect_vm(vm_name)
+        orphan = False
+        existing: Optional[DhcpHostEntry] = None
+
+        if vm_info is not None:
+            net_name, vm_mac = resolve_vm_nat_interface(vm_info, args.network)
+            net = inspect_network(net_name)
+            require_usable_nat_network(net)
+            existing = net.host_by_mac(vm_mac)
+            if existing is None:
+                raise NatIpError(
+                    f"VM '{vm_name}' ({vm_mac}) has no DHCP host reservation on '{net.name}' "
+                    "(it already uses dynamic DHCP)."
+                )
+        else:
+            # Allow cleaning up an orphaned reservation for a deleted VM.
+            net_name = validate_network_name(args.network or "default")
+            net = inspect_network(net_name)
+            require_usable_nat_network(net)
+            matches = net.hosts_by_name(vm_name)
+            if not matches:
+                raise NatIpError(
+                    f"VM '{vm_name}' not found in libvirt and no orphaned DHCP reservation named "
+                    f"'{vm_name}' exists on '{net.name}'."
+                )
+            if len(matches) > 1:
+                raise NatIpError(
+                    f"Multiple orphaned DHCP reservations named '{vm_name}' exist on '{net.name}'; "
+                    "clean them up with 'virsh net-edit'."
+                )
+            existing = matches[0]
+            orphan = True
+
+        # Cross-tool protection: refuse unpinning while kvm-vm-forward has enabled rules for this VM.
+        warnings: List[str] = []
+        def_method, _ = load_kvm_vm_ipv4_config(vm_name)
+        forwards = load_forward_summaries()
+        my_fwd = forwards.get(vm_name)
+        if my_fwd and my_fwd.network == net.name and my_fwd.enabled and def_method != "static":
+            msg = (
+                f"VM '{vm_name}' has active port-forwarding rules in {my_fwd.path} relying on "
+                f"fixed IP {existing.ip}. Switching back to dynamic DHCP can break forwarding or "
+                "redirect traffic to another VM"
+            )
+            if args.force:
+                warnings.append(f"{msg} (overridden with --force)")
+            else:
+                raise NatIpError(
+                    f"{msg}. Run 'sudo kvm-vm-forward disable {vm_name}' or 'delete {vm_name}' first, "
+                    "or pass --force."
+                )
+
+        host_xml = existing.to_host_xml()
+        cmd = build_net_update_cmd(net, "delete", host_xml)
+
+        for w in warnings:
+            print(f"[WARN] {w}")
+
+        if args.dry_run:
+            kind = "orphaned DHCP host reservation" if orphan else "DHCP host reservation"
+            print(f"Dry run: would remove {kind} for '{vm_name}' on '{net.name}':")
+            print(f"  {host_xml}")
+            print(f"  Command: {' '.join(cmd)}")
+            return 0
+
+        if not args.yes:
+            if not sys.stdin.isatty():
+                raise NatIpError("Refusing to unpin without --yes in non-interactive mode")
+            ans = input(
+                f"Type VM name '{vm_name}' to remove fixed IP {existing.ip} on '{net.name}': "
+            ).strip()
+            if ans != vm_name:
+                raise NatIpError("Aborted: confirmation did not match VM name")
+
+        run(cmd, check=True)
+        if orphan:
+            print(
+                f"Removed orphaned DHCP reservation for deleted VM '{vm_name}' "
+                f"({existing.mac} -> {existing.ip}) on '{net.name}'."
+            )
+        else:
+            print(
+                f"Unpinned VM '{vm_name}' ({existing.mac}, previously {existing.ip}) on '{net.name}'; "
+                "VM now uses dynamic DHCP."
+            )
+            if vm_info is not None and vm_info.state == "running":
+                print(
+                    f"NOTICE: VM '{vm_name}' is currently running and will keep its current lease "
+                    "until expiry, guest DHCP renewal, or manual VM reboot "
+                    "(kvm-vm-nat-ip does not reboot VMs)."
+                )
+    return 0
+
+
+def _collect_network_rows(
+    net: NatNetworkInfo,
+    vms: Sequence[VMDomainInfo],
+    forwards: Dict[str, ForwardConfigSummary],
+) -> List[Dict[str, Any]]:
+    leases = list_dhcp_leases(net.name)
+    rows: List[Dict[str, Any]] = []
+    seen_macs = set()
+
+    for vm in sorted(vms, key=lambda v: v.name):
+        for iface_net, mac in vm.nat_interfaces:
+            if iface_net != net.name:
+                continue
+            seen_macs.add(mac)
+            res = net.host_by_mac(mac) if mac else None
+            def_method, def_static = load_kvm_vm_ipv4_config(vm.name)
+            fwd_sum = forwards.get(vm.name)
+            fwd_state = "-"
+            if fwd_sum and fwd_sum.network == net.name:
+                fwd_state = "enabled" if fwd_sum.enabled else "disabled"
+
+            if res is not None:
+                ip_mode = "pinned"
+                configured_ip = str(res.ip)
+            elif def_method == "static" and def_static:
+                ip_mode = "static"
+                configured_ip = def_static
+            elif def_method == "disabled":
+                ip_mode = "disabled"
+                configured_ip = "-"
+            else:
+                ip_mode = "dynamic"
+                configured_ip = "-"
+
+            rows.append({
+                "vm": vm.name,
+                "network": net.name,
+                "vm_state": vm.state,
+                "ip_mode": ip_mode,
+                "configured_ip": configured_ip,
+                "live_lease": leases.get(mac, "-") if mac else "-",
+                "mac": mac or "-",
+                "forward": fwd_state,
+            })
+
+    # Include orphaned DHCP reservations whose MAC belongs to no existing VM
+    for host in sorted(net.dhcp_hosts, key=lambda h: (h.name or "", str(h.ip))):
+        if host.mac in seen_macs:
+            continue
+        vm_label = host.name or "<unnamed>"
+        fwd_sum = forwards.get(host.name) if host.name else None
+        fwd_state = "-"
+        if fwd_sum and fwd_sum.network == net.name:
+            fwd_state = "enabled" if fwd_sum.enabled else "disabled"
+        rows.append({
+            "vm": vm_label,
+            "network": net.name,
+            "vm_state": "missing",
+            "ip_mode": "orphan",
+            "configured_ip": str(host.ip),
+            "live_lease": leases.get(host.mac, "-"),
+            "mac": host.mac,
+            "forward": fwd_state,
+        })
+    return rows
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    require_commands(["virsh"])
+    forwards = load_forward_summaries()
+    vm_infos = [info for name in list_all_vm_names() if (info := inspect_vm(name)) is not None]
+
+    nets: List[NatNetworkInfo] = []
+    if args.all_networks:
+        for nname in list_all_network_names():
+            net = inspect_network(nname)
+            if net.forward_mode == "nat":
+                nets.append(net)
+    else:
+        net = inspect_network(args.network or "default")
+        if net.forward_mode != "nat":
+            raise NatIpError(f"Libvirt network '{net.name}' is not a NAT network")
+        nets.append(net)
+
+    rows: List[Dict[str, Any]] = []
+    for net in nets:
+        rows.extend(_collect_network_rows(net, vm_infos, forwards))
+
+    if args.json:
+        print(json.dumps({"entries": rows}, indent=2))
+        return 0
+    if not rows:
+        print("No NAT VMs or DHCP reservations found.")
+        return 0
+
+    headers = ["VM", "NET", "VM_STATE", "IP_MODE", "CONFIGURED_IP", "LIVE_LEASE", "MAC", "FORWARD"]
+    keys = ["vm", "network", "vm_state", "ip_mode", "configured_ip", "live_lease", "mac", "forward"]
+    widths = [max(len(h), *(len(str(r[k])) for r in rows)) for h, k in zip(headers, keys)]
+    fmt = "  ".join(f"{{:{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print(fmt.format(*("-" * w for w in widths)))
+    for row in rows:
+        print(fmt.format(*(str(row[k]) for k in keys)))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    require_commands(["virsh"])
+    vm_name = validate_vm_name(args.vm)
+    vm_info = inspect_vm(vm_name)
+    if vm_info is None:
+        raise NatIpError(f"VM '{vm_name}' not found in libvirt")
+    net_name, vm_mac = resolve_vm_nat_interface(vm_info, args.network)
+    net = inspect_network(net_name)
+    if net.forward_mode != "nat":
+        raise NatIpError(f"Libvirt network '{net.name}' is not a NAT network")
+
+    res = net.host_by_mac(vm_mac)
+    leases = list_dhcp_leases(net.name)
+    live_lease = leases.get(vm_mac)
+    def_method, def_static = load_kvm_vm_ipv4_config(vm_name)
+    forwards = load_forward_summaries()
+    my_fwd = forwards.get(vm_name)
+    fwd_info = (
+        {"enabled": my_fwd.enabled, "guest_ip": my_fwd.guest_ip, "path": str(my_fwd.path)}
+        if my_fwd and my_fwd.network == net.name else None
+    )
+
+    if res is not None:
+        ip_mode = "pinned"
+        configured_ip: Optional[str] = str(res.ip)
+    elif def_method == "static" and def_static:
+        ip_mode = "static"
+        configured_ip = def_static
+    elif def_method == "disabled":
+        ip_mode = "disabled"
+        configured_ip = None
+    else:
+        ip_mode = "dynamic"
+        configured_ip = None
+
+    payload = {
+        "vm": vm_name,
+        "vm_state": vm_info.state,
+        "network": net.name,
+        "bridge": net.bridge,
+        "subnet": str(net.subnet) if net.subnet else None,
+        "gateway": str(net.gateway) if net.gateway else None,
+        "mac": vm_mac,
+        "ip_mode": ip_mode,
+        "configured_ip": configured_ip,
+        "dhcp_reservation": {"mac": res.mac, "name": res.name, "ip": str(res.ip)} if res else None,
+        "kvm_vm_ipv4_method": def_method,
+        "kvm_vm_static_ip": def_static,
+        "live_lease": live_lease,
+        "lease_matches_configured": (live_lease == configured_ip) if (live_lease and configured_ip) else None,
+        "forward": fwd_info,
+    }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"VM:               {vm_name} ({vm_info.state})")
+    print(f"Network:          {net.name} ({net.bridge or '-'}, {net.subnet or '-'})")
+    print(f"MAC:              {vm_mac}")
+    print(f"IP mode:          {ip_mode}")
+    print(f"Configured IP:    {configured_ip or '-'}")
+    print(f"Live DHCP lease:  {live_lease or '-'}")
+    if def_method:
+        extra = f" ({def_static})" if def_static else ""
+        print(f"kvm-vm YAML IPv4: {def_method}{extra}")
+    if fwd_info:
+        state_s = "enabled" if fwd_info["enabled"] else "disabled"
+        print(f"kvm-vm-forward:   {state_s} (guest_ip={fwd_info['guest_ip']}, {fwd_info['path']})")
+    else:
+        print("kvm-vm-forward:   none")
+    if vm_info.state == "running" and configured_ip and live_lease and live_lease != configured_ip:
+        print(
+            f"[WARN] Running VM lease ({live_lease}) differs from configured IP ({configured_ip}); "
+            "renew DHCP in the guest or reboot manually."
+        )
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    require_commands(["virsh"])
+    items: List[CheckItem] = []
+
+    vm_info: Optional[VMDomainInfo] = None
+    vm_mac = ""
+    net_name = args.network
+
+    if args.vm:
+        validate_vm_name(args.vm)
+        vm_info = inspect_vm(args.vm)
+        if vm_info is None:
+            items.append(CheckItem("vm", "FAIL", f"VM '{args.vm}' not found in libvirt"))
+        else:
+            try:
+                net_name, vm_mac = resolve_vm_nat_interface(vm_info, net_name)
+                items.append(CheckItem("vm", "OK", f"VM '{args.vm}' ({vm_info.state}) on '{net_name}' ({vm_mac})"))
+            except NatIpError as exc:
+                items.append(CheckItem("vm", "FAIL", str(exc)))
+
+    net_name = net_name or "default"
+    net: Optional[NatNetworkInfo] = None
+    try:
+        net = inspect_network(net_name)
+        require_usable_nat_network(net)
+        items.append(
+            CheckItem("nat_network", "OK", f"NAT network '{net.name}' is active on {net.bridge} ({net.subnet}) with DHCP")
+        )
+    except NatIpError as exc:
+        items.append(CheckItem("nat_network", "FAIL", str(exc)))
+
+    forwards = load_forward_summaries()
+    if net is not None and net.active and net.forward_mode == "nat":
+        leases = list_dhcp_leases(net.name)
+        if args.vm and vm_info is not None and vm_mac:
+            res = net.host_by_mac(vm_mac)
+            def_method, def_static = load_kvm_vm_ipv4_config(vm_info.name)
+            live_lease = leases.get(vm_mac)
+            if res is not None:
+                items.append(CheckItem("ip_mode", "OK", f"Pinned via DHCP reservation to {res.ip}"))
+                if vm_info.state == "running" and live_lease and live_lease != str(res.ip):
+                    items.append(
+                        CheckItem(
+                            "lease_sync",
+                            "WARN",
+                            f"Live lease is {live_lease}, expected pinned IP {res.ip} "
+                            "(renew DHCP inside guest or reboot manually)",
+                        )
+                    )
+            elif def_method == "static" and def_static:
+                items.append(CheckItem("ip_mode", "OK", f"Guest-side static IP {def_static} in kvm-vm definition"))
+            else:
+                items.append(CheckItem("ip_mode", "INFO", f"Dynamic DHCP (live lease: {live_lease or 'none'})"))
+
+            my_fwd = forwards.get(vm_info.name)
+            if my_fwd and my_fwd.network == net.name and my_fwd.enabled:
+                expected_ip = str(res.ip) if res else def_static
+                if not expected_ip:
+                    items.append(
+                        CheckItem(
+                            "forward_consistency",
+                            "FAIL",
+                            f"Active forward config {my_fwd.path} expects {my_fwd.guest_ip}, "
+                            f"but '{vm_info.name}' has no fixed IP reservation or static definition",
+                        )
+                    )
+                elif expected_ip != my_fwd.guest_ip:
+                    items.append(
+                        CheckItem(
+                            "forward_consistency",
+                            "FAIL",
+                            f"Active forward config {my_fwd.path} targets {my_fwd.guest_ip}, "
+                            f"but VM fixed IP is {expected_ip}",
+                        )
+                    )
+                else:
+                    items.append(
+                        CheckItem("forward_consistency", "OK", f"Matches active forward config ({my_fwd.guest_ip})")
+                    )
+        else:
+            # Network-wide consistency audit
+            all_vms = [info for name in list_all_vm_names() if (info := inspect_vm(name)) is not None]
+            mac_to_vm: Dict[str, VMDomainInfo] = {}
+            for v in all_vms:
+                for n, m in v.nat_interfaces:
+                    if n == net.name and m:
+                        mac_to_vm[m] = v
+            for host in net.dhcp_hosts:
+                v = mac_to_vm.get(host.mac)
+                if v is None:
+                    label = host.name or host.mac
+                    items.append(
+                        CheckItem(
+                            "orphan_reservation",
+                            "WARN",
+                            f"Orphaned DHCP reservation on '{net.name}': {label} ({host.mac} -> {host.ip}) "
+                            "does not match any existing VM",
+                        )
+                    )
+                elif v.state == "running":
+                    live = leases.get(host.mac)
+                    if live and live != str(host.ip):
+                        items.append(
+                            CheckItem(
+                                "lease_sync",
+                                "WARN",
+                                f"Running VM '{v.name}' holds lease {live} instead of pinned {host.ip}",
+                            )
+                        )
+            for fvm, fsum in forwards.items():
+                if fsum.network != net.name or not fsum.enabled:
+                    continue
+                v = next((x for x in all_vms if x.name == fvm), None)
+                if v is None:
+                    items.append(
+                        CheckItem("forward_consistency", "FAIL", f"Enabled forward {fsum.path} references missing VM '{fvm}'")
+                    )
+                    continue
+                macs = [m for n, m in v.nat_interfaces if n == net.name and m]
+                res = net.host_by_mac(macs[0]) if macs else None
+                def_method, def_static = load_kvm_vm_ipv4_config(fvm)
+                fixed = str(res.ip) if res else (def_static if def_method == "static" else None)
+                if not fixed:
+                    items.append(
+                        CheckItem(
+                            "forward_consistency",
+                            "FAIL",
+                            f"Enabled forward {fsum.path} ({fsum.guest_ip}) has no DHCP reservation or static def for '{fvm}'",
+                        )
+                    )
+                elif fixed != fsum.guest_ip:
+                    items.append(
+                        CheckItem(
+                            "forward_consistency",
+                            "FAIL",
+                            f"Enabled forward {fsum.path} targets {fsum.guest_ip}, but '{fvm}' fixed IP is {fixed}",
+                        )
+                    )
+
+    has_fail = any(i.status == "FAIL" for i in items)
+    if args.json:
+        print(json.dumps({"ok": not has_fail, "checks": [i.to_dict() for i in items]}, indent=2))
+    else:
+        for item in items:
+            print(f"[{item.status:4s}] {item.name}: {item.message}")
+    return 1 if has_fail else 0
+
+
+# ---------------------------------------------------------------------------
+# Argument parser and entrypoint
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="kvm-vm-nat-ip",
+        description=(
+            "Optional companion tool to switch libvirt NAT VMs between dynamic DHCP "
+            "and fixed IPv4 addresses via libvirt DHCP host reservations."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"kvm-vm-nat-ip {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_pin = sub.add_parser("pin", help="Pin a NAT VM to a fixed IPv4 via libvirt DHCP reservation")
+    p_pin.add_argument("vm", help="Target libvirt VM name")
+    grp = p_pin.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--ip", help="Fixed IPv4 address inside the NAT subnet")
+    grp.add_argument(
+        "--from-lease",
+        action="store_true",
+        help="Pin the VM's current live DHCP lease IP in place (zero IP change / no reboot)",
+    )
+    p_pin.add_argument("--network", help="Libvirt NAT network name (auto-detected from VM XML)")
+    p_pin.add_argument("--dry-run", action="store_true", help="Validate and show planned virsh command without modifying")
+    p_pin.add_argument("--force", action="store_true", help="Override active lease or kvm-vm-forward safety checks")
+
+    p_unpin = sub.add_parser("unpin", help="Remove a VM's DHCP reservation so it uses dynamic DHCP again")
+    p_unpin.add_argument("vm", help="Target libvirt VM name (or deleted VM name for orphan cleanup)")
+    p_unpin.add_argument("--network", help="Libvirt NAT network name (auto-detected from VM XML, or 'default' for orphan)")
+    p_unpin.add_argument("--yes", action="store_true", help="Skip confirmation prompt")
+    p_unpin.add_argument("--dry-run", action="store_true", help="Validate and show planned virsh command without modifying")
+    p_unpin.add_argument("--force", action="store_true", help="Allow unpinning even if kvm-vm-forward has enabled rules")
+
+    p_list = sub.add_parser("list", help="List NAT VMs, their IP modes, DHCP reservations, and live leases")
+    net_grp = p_list.add_mutually_exclusive_group()
+    net_grp.add_argument("--network", help="Libvirt NAT network name (default: 'default')")
+    net_grp.add_argument("--all-networks", action="store_true", help="List across all NAT networks")
+    p_list.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_show = sub.add_parser("show", help="Show detailed NAT IP status for one VM")
+    p_show.add_argument("vm", help="Target libvirt VM name")
+    p_show.add_argument("--network", help="Libvirt NAT network name (auto-detected from VM XML)")
+    p_show.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_check = sub.add_parser("check", help="Check NAT DHCP reservation health and consistency with kvm-vm-forward")
+    p_check.add_argument("vm", nargs="?", help="Optional VM name to inspect")
+    p_check.add_argument("--network", help="Libvirt NAT network name (default: auto or 'default')")
+    p_check.add_argument("--json", action="store_true", help="Output JSON")
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "pin":
+            return cmd_pin(args)
+        if args.command == "unpin":
+            return cmd_unpin(args)
+        if args.command == "list":
+            return cmd_list(args)
+        if args.command == "show":
+            return cmd_show(args)
+        if args.command == "check":
+            return cmd_check(args)
+        raise NatIpError(f"Unknown command: {args.command}")
+    except NatIpError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
