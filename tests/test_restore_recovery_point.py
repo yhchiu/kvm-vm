@@ -54,3 +54,61 @@ def test_restore_main_checks_the_chain_through_cli(tmp_path, monkeypatch, point,
     assert check == [["kvm-vm", "backup", "check", str(backup)] +
                      ([] if point is None else ["--until", f"virtnbdbackup.{point}"])]
     assert any(c[0] == "virtnbdrestore" for c in calls) == accepted
+
+
+def test_restore_destination_checks_uuid_mac_and_local_static_ip(tmp_path, monkeypatch):
+    mgmt = tmp_path / "management"
+    mgmt.mkdir()
+    def_dir = tmp_path / "definitions"
+    def_dir.mkdir()
+
+    (mgmt / "domain.xml").write_text(
+        "<domain><name>web01</name><uuid>11111111-1111-1111-1111-111111111111</uuid>"
+        "<devices><interface type='bridge'><mac address='52:54:00:aa:bb:01'/><source bridge='br0'/></interface></devices></domain>",
+        encoding="utf-8",
+    )
+    (mgmt / "effective.yaml").write_text(
+        "version: 1\nvm:\n  name: web01\nnetwork:\n  mode: bridge\n  bridge: br0\n  ipv4:\n    method: static\n    address: 192.0.2.50/24\n    gateway: 192.0.2.1\n",
+        encoding="utf-8",
+    )
+    (def_dir / "other01.yaml").write_text(
+        "version: 1\nvm:\n  name: other01\nnetwork:\n  mode: bridge\n  bridge: br0\n  ipv4:\n    method: static\n    address: 192.0.2.50/24\n    gateway: 192.0.2.1\n",
+        encoding="utf-8",
+    )
+
+    state = {"uuids": "", "mac": "52:54:00:aa:bb:99", "host_ips": []}
+
+    def fake_run(*args, check=True, capture=True):
+        if args[:2] == ("ip", "-j"):
+            return json.dumps(state["host_ips"])
+        if args[0] == "virsh":
+            sub = args[3]
+            if sub == "list" and "--name" in args:
+                return "other01\n"
+            if sub == "list" and "--uuid" in args:
+                return state["uuids"]
+            if sub == "domiflist":
+                return f"vnet0 bridge br0 virtio {state['mac']}\n"
+        return ""
+
+    monkeypatch.setattr(restore, "run", fake_run)
+    monkeypatch.setattr(restore.shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+
+    # UUID conflict
+    state["uuids"] = "11111111-1111-1111-1111-111111111111\n"
+    with pytest.raises(RuntimeError, match="Destination UUID conflict"):
+        restore.check_destination_conflicts("web01", mgmt, def_dir)
+    state["uuids"] = ""
+
+    # MAC conflict
+    state["mac"] = "52:54:00:aa:bb:01"
+    with pytest.raises(RuntimeError, match="Destination MAC conflict"):
+        restore.check_destination_conflicts("web01", mgmt, def_dir)
+    state["mac"] = "52:54:00:aa:bb:99"
+
+    # Static IP conflict with destination VM definition -> blocked by default, allowed with allow_ip_conflict
+    with pytest.raises(RuntimeError, match=r"(?s)Destination static IP conflict.*other01"):
+        restore.check_destination_conflicts("web01", mgmt, def_dir)
+    allowed = restore.check_destination_conflicts("web01", mgmt, def_dir, allow_ip_conflict=True)
+    assert len(allowed) == 1
+

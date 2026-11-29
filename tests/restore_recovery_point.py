@@ -13,6 +13,7 @@ Supported sets: either a full-only set written by tests/prepare_full_backup.py
 """
 
 import argparse
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,8 @@ import shutil
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+
+import yaml
 
 KEY_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
@@ -71,6 +74,127 @@ def wait_for_ssh(name, key, timeout=240):
     raise RuntimeError("Guest SSH did not become reachable (last IP %s)" % ip)
 
 
+def _attachment_key(net):
+    if not isinstance(net, dict):
+        return None
+    mode = str(net.get("mode", "bridge")).lower()
+    if mode == "bridge":
+        return ("bridge", str(net.get("bridge") or "br0"))
+    if mode == "macvtap":
+        return ("macvtap", str(net["parent"])) if net.get("parent") else None
+    if mode == "nat":
+        return ("nat", str(net.get("libvirt_network") or "default"))
+    return None
+
+
+def _static_ips(net):
+    ips = []
+    if not isinstance(net, dict):
+        return ips
+    for key in ("ipv4", "ipv6"):
+        sec = net.get(key)
+        if not isinstance(sec, dict) or str(sec.get("method", "")).lower() != "static" or not sec.get("address"):
+            continue
+        try:
+            ips.append(ipaddress.ip_interface(str(sec["address"])).ip)
+        except ValueError:
+            continue
+    return ips
+
+
+def check_destination_conflicts(name, management, definition_dir, *, allow_ip_conflict=False):
+    """Fail fast on destination UUID, MAC, or local static IP conflicts."""
+    domain_xml_path = management / "domain.xml"
+    effective_yaml_path = management / "effective.yaml"
+    if not domain_xml_path.is_file() and not effective_yaml_path.is_file():
+        return []
+
+    existing_domains = {
+        ln.strip() for ln in virsh("list", "--all", "--name", check=False).splitlines() if ln.strip()
+    }
+
+    if domain_xml_path.is_file():
+        root = ET.fromstring(domain_xml_path.read_text(encoding="utf-8"))
+        target_uuid = (root.findtext("uuid") or "").strip().lower()
+        if target_uuid:
+            existing_uuids = {
+                ln.strip().lower() for ln in virsh("list", "--all", "--uuid", check=False).splitlines() if ln.strip()
+            }
+            if target_uuid in existing_uuids:
+                raise RuntimeError("Destination UUID conflict: " + target_uuid)
+
+        target_macs = {
+            el.attrib["address"].strip().lower()
+            for el in root.findall("./devices/interface/mac")
+            if el.attrib.get("address")
+        }
+        if target_macs:
+            for other in sorted(existing_domains):
+                if other == name:
+                    continue
+                for line in virsh("domiflist", other, check=False).splitlines():
+                    cols = line.split()
+                    if len(cols) >= 5 and cols[-1].lower() in target_macs:
+                        raise RuntimeError(f"Destination MAC conflict ({cols[-1].lower()}) with existing VM '{other}'")
+
+    ip_conflicts = []
+    if effective_yaml_path.is_file():
+        cfg = yaml.safe_load(effective_yaml_path.read_text(encoding="utf-8")) or {}
+        net = cfg.get("network") if isinstance(cfg, dict) else None
+        target_ips = set(_static_ips(net))
+        target_attach = _attachment_key(net)
+        if target_ips:
+            if shutil.which("ip"):
+                out = run("ip", "-j", "addr", "show", check=False)
+                if out.strip():
+                    try:
+                        entries = json.loads(out)
+                    except json.JSONDecodeError:
+                        entries = []
+                    for entry in entries:
+                        ifname = str(entry.get("ifname", ""))
+                        for ai in entry.get("addr_info", []):
+                            if not ai.get("local"):
+                                continue
+                            try:
+                                addr = ipaddress.ip_address(str(ai["local"]))
+                            except ValueError:
+                                continue
+                            if not (addr.is_loopback or addr.is_link_local) and addr in target_ips:
+                                ip_conflicts.append(f"Static IP {addr} conflicts with destination host interface '{ifname}'")
+
+            if definition_dir.is_dir():
+                for path in sorted(definition_dir.glob("*.yaml")):
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    try:
+                        other_cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                    except (OSError, yaml.YAMLError):
+                        continue
+                    other_name = (other_cfg.get("vm") or {}).get("name") or path.stem
+                    if other_name == name or other_name not in existing_domains:
+                        continue
+                    other_net = other_cfg.get("network")
+                    if target_attach and _attachment_key(other_net) != target_attach:
+                        continue
+                    for other_ip in _static_ips(other_net):
+                        if other_ip in target_ips:
+                            ip_conflicts.append(
+                                f"Static IP {other_ip} conflicts with destination VM '{other_name}' ({path})"
+                            )
+
+    if ip_conflicts:
+        if allow_ip_conflict:
+            for item in ip_conflicts:
+                print("WARNING (allowing IP conflict with --no-start):", item, flush=True)
+            return ip_conflicts
+        raise RuntimeError(
+            "Destination static IP conflict:\n  - " + "\n  - ".join(ip_conflicts)
+            + "\nUse --no-start --allow-ip-conflict if pre-staging a replacement VM."
+        )
+    return []
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--set", required=True, type=Path, help="Transferred recovery-set directory")
@@ -78,11 +202,16 @@ def main():
     parser.add_argument("--name", required=True, help="Exact domain name recorded in the set")
     parser.add_argument("--point", type=int, help="Recovery point number (point-based sets)")
     parser.add_argument("--single", action="store_true", help="Full-only set with a top-level management directory")
+    parser.add_argument("--no-start", action="store_true", help="Define the restored VM without starting it")
+    parser.add_argument("--allow-ip-conflict", action="store_true",
+                        help="Allow local static IP conflict when pre-staging (requires --no-start)")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise RuntimeError("Run as root on the replacement host")
     if args.single == (args.point is not None):
         raise RuntimeError("Choose either --single or --point N")
+    if args.allow_ip_conflict and not args.no_start:
+        raise RuntimeError("--allow-ip-conflict requires --no-start so the restored VM does not boot with a duplicate IP")
     os.environ["LC_ALL"] = "C"
     os.umask(0o077)
     recovery, name = args.set, args.name
@@ -109,6 +238,7 @@ def main():
     for path in (disk, cloud_dir, restored, definition_dir / (name + ".yaml")):
         if path.exists():
             raise RuntimeError("Destination path conflict: " + str(path))
+    check_destination_conflicts(name, management, definition_dir, allow_ip_conflict=args.allow_ip_conflict)
     # virtnbdrestore exits 0 for a missing increment or an unknown --until, so refuse first.
     run("kvm-vm", "backup", "check", str(backup), *until, capture=False)
     start = time.monotonic()
@@ -149,6 +279,9 @@ def main():
     if config is not None:
         assert int(defined.findtext("vcpu")) == config["vcpus"], "vCPU configuration of the chosen point"
         assert int(defined.findtext("memory")) // 1024 == config["memory_mib"], "memory of the chosen point"
+    if args.no_start:
+        print("RESTORE DEFINED (domain left shut off due to --no-start): " + name, flush=True)
+        return
     boot = time.monotonic()
     virsh("start", name)
     ip = wait_for_ssh(name, args.key)
