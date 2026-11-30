@@ -1,0 +1,103 @@
+# Bridge / Macvtap guest IP maintenance (`kvm-vm-ip`)
+
+`kvm-vm-ip` is an optional, one-shot companion CLI for local, kvm-vm-managed
+Bridge/Macvtap VMs. It is not a configuration controller. Use `kvm-vm-nat-ip`
+for NAT DHCP reservations. Install/upgrade both the core and companion together
+with `sudo sh ./install.sh`. For nonstandard executable locations, set
+`KVM_VM_CORE` to the absolute path of the trusted, matching kvm-vm executable
+(an administrator-controlled setting). `IP_DEST` overrides the install location.
+
+## Usage
+
+```sh
+sudo kvm-vm-ip list
+sudo kvm-vm-ip show web01 --json
+sudo kvm-vm-ip check web01
+sudo kvm-vm-ip set web01 --ipv4 192.0.2.20/24 --dry-run
+sudo kvm-vm-ip set web01 --ipv4 192.0.2.20/24 --yes
+sudo kvm-vm-ip set web01 --ipv6 2001:db8::20/64 --gateway6 fe80::1 --dns6 2001:db8::53
+sudo kvm-vm-ip set web01 --ipv4 192.0.2.20/24 --gateway4 192.0.2.1 --dns4 192.0.2.53 --ipv6 2001:db8::20/64
+sudo kvm-vm-ip set web01 --ipv4 dhcp
+sudo kvm-vm-ip set web01 --ipv6 dhcp
+sudo kvm-vm-ip set web01 --ipv4 192.0.2.20/24 --config-only --no-seed-update
+```
+
+Omitted fields retain their saved YAML values, not inferred guest values.
+Use comma-separated DNS addresses, `--dns4 none` / `--dns6 none` to clear
+static DNS, or `--gateway6 none` to omit the IPv6 default gateway. IPv4 static
+configuration requires a gateway. When changing subnets, specify a new gateway
+if the old on-subnet gateway is no longer on-subnet. `--ip`, `--gateway`, `--dns`
+and `--dhcp` are IPv4 convenience aliases. `dhcp` clears the target family's
+static settings. Existing `disabled` means no managed static/DHCP address,
+not disabling the kernel IPv6 stack. This CLI does not implement disabling
+an IP family, multi-address management or changing RA policy explicitly.
+
+## Behavior and requirements
+
+- A running guest, working QEMU Guest Agent with guest-exec enabled, Python 3,
+  iproute2, timeout/flock, and an identifiable simple network configuration.
+  Netplan also needs PyYAML in the guest (normally installed with cloud-init).
+  Intended backends: single cloud-init Netplan file, simple cloud-init ifupdown
+  file, or one active Ethernet NetworkManager profile. Complex configuration,
+  multiple virtual NICs, and unknown backends are rejected. Native networkd
+  configuration, Windows, VLAN/bonding, policy routing, custom on-link routes,
+  prefix delegation and arbitrary guest configurations are outside scope.
+- A local QEMU connection, canonical effective YAML/state, matching live and
+  persistent NIC identity, and no conflicting recovery metadata or disk jobs.
+  Local IP conflict checks are best effort, not a replacement for network IPAM
+  or conflict checks on other hosts. Ensure the chosen address is available.
+- The default operation plans and confirms, stages a new seed, updates the
+  guest's persistent settings via QGA, verifies the requested address/default
+  gateway, atomically updates YAML and exchanges the seed. The guest is not
+  rebooted. Network activation may interrupt both families temporarily. Use
+  the console or another out-of-band path and a maintenance window.
+- A family not requested is not rewritten in the guest configuration or YAML.
+  Existing RA/Link-local settings are retained where the backend supports it;
+  NM IPv6 `auto` retains RA/SLAAC and requests DHCPv6 when advertised, while
+  explicit `dhcp` mode follows NetworkManager's DHCPv6 semantics. Switching
+  methods can change RA behavior; check it on your network. Runtime validation
+  checks address/default-route presence, not DHCP lease origin, DNS resolution,
+  external reachability or absence of every additional runtime address.
+- `--config-only` does not directly edit the guest, but still updates the seed
+  by default. Cloud-init may consume the changed seed on a later boot. Combine
+  with `--no-seed-update` for a YAML-only change. A shut-off VM requires
+  `--config-only`. With `--no-seed-update`, the old seed may be used on a later
+  cloud-init rerun. Reinstall uses the current saved YAML.
+- Seed rebuilding only regenerates `network-config` and `seed.img`, keeping
+  `user-data`, `meta-data`, instance ID and the canonical source path. For a
+  running VM the read-only CD-ROM is ejected and reinserted with `--live`,
+  without `--force`; persistent XML already points at the canonical path.
+  A successful media change does not force cloud-init to run. Do not run
+  `cloud-init clean` to apply routine IP changes.
+- `show`, `list`, `check` compare observed global addresses on the target MAC
+  with configured addresses; `MATCH` is address presence, not proof of full
+  configuration consistency. `UNKNOWN` means unavailable observation;
+  `DHCP` and `UNMANAGED` do not assert lease or disabled-stack status. `check`
+  returns 1 for mismatch, 2 for unknown static address, otherwise 0.
+
+## Failure handling
+
+The existing lifecycle lock covers mutation and dry-run. External virsh/guest
+changes do not honor this lock; avoid concurrent maintenance. There is no
+cross-system transaction. Guest file backups or NM property snapshots are
+stored in `/var/backups/kvm-vm-ip/` in the guest. Normal apply/verify failure
+attempts to restore the original guest settings. RPC timeouts, abrupt process
+termination or rollback failures can leave partial changes. Inspect the console,
+backup, saved YAML, `virsh dumpxml` and live CD-ROM before retrying. A failed
+seed exchange attempts to restore the old file and reinsert it; the reported
+`.ip-seed-*` staging directory is retained on failure. If media is detached,
+restore the original canonical seed if necessary, then use
+`virsh change-media VM TARGET --insert /absolute/path/to/seed.img --live` only
+after inspecting its source and the saved staging files. Do not delete staging
+files or a stale lifecycle lock until the VM and disk state are verified.
+Use the same desired values to retry, or `--config-only` after verifying guest
+settings. No background services, database or automatic drift reconciliation.
+
+## Validation status
+
+Development implementation; offline tests are in `tests/test_guest_ip_tool.py`.
+Before production use, complete the real-host matrix in
+[Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
+
+References: [virsh change-media](https://libvirt.org/manpages/virsh.html#change-media),
+[NetworkManager settings](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/nm-settings-nmcli.html).

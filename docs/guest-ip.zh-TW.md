@@ -1,0 +1,65 @@
+# Bridge／Macvtap VM IP 維護（`kvm-vm-ip`）
+
+本工具為本機 kvm-vm 受管 VM 的選用 CLI，不增加常駐服務、資料庫或自動
+調和機制。NAT DHCP 固定 IP 請使用 `kvm-vm-nat-ip`。以 `sudo sh ./install.sh`
+同時安裝或升級主程式與輔助工具。自訂執行檔路徑時，可由管理員透過
+`KVM_VM_CORE` 指定可信且同版本的主程式絕對路徑；`IP_DEST` 可調整安裝位置。
+
+```sh
+sudo kvm-vm-ip list
+sudo kvm-vm-ip show web01 --json
+sudo kvm-vm-ip check web01
+sudo kvm-vm-ip set web01 --ipv4 192.0.2.20/24 --dry-run
+sudo kvm-vm-ip set web01 --ipv4 192.0.2.20/24 --yes
+sudo kvm-vm-ip set web01 --ipv6 2001:db8::20/64 --gateway6 fe80::1 --dns6 2001:db8::53
+sudo kvm-vm-ip set web01 --ipv4 192.0.2.20/24 --gateway4 192.0.2.1 --dns4 192.0.2.53 --ipv6 2001:db8::20/64
+sudo kvm-vm-ip set web01 --ipv4 dhcp
+sudo kvm-vm-ip set web01 --ipv6 dhcp
+sudo kvm-vm-ip set web01 --ipv4 192.0.2.20/24 --config-only --no-seed-update
+```
+
+省略欄位沿用有效 YAML 的設定，而非從 Guest 推測。IPv4 靜態設定需要 Gateway；
+跨網段且舊 Gateway 不再位於同一子網時，需明確提供新 Gateway。DNS 可用逗號
+分隔；`--dns4 none`／`--dns6 none` 清除靜態 DNS，`--gateway6 none` 可省略 IPv6
+Gateway。`--ip`、`--gateway`、`--dns`、`--dhcp` 是 IPv4 簡寫。`dhcp` 清除該
+協定的靜態設定；原有 `disabled` 並不等同於停用核心 IPv6 stack。
+
+## 行為與限制
+
+- 預設需運行中的 Guest、可用 QGA guest-exec、Python 3、iproute2、timeout/flock。
+  Netplan 另需 Guest PyYAML（cloud-init 通常已安裝）。只處理單一 cloud-init
+  Netplan 檔案、簡單 ifupdown cloud-init 檔案或單一啟用的 NetworkManager
+  Ethernet profile；遇到複雜設定、多虛擬 NIC 或未知 backend 即拒絕自動修改。
+- 預檢驗證 Live／Persistent XML 與 MAC、有效 YAML、生命週期鎖、復原 metadata、
+  disk jobs 及本機 IP 衝突。衝突檢查為 best effort，無法保證其他 Host 或外部
+  網段未使用該 IP。請先確認位址可用。
+- 預設先準備 Seed，再修改 Guest 持久設定、驗證實際 IP／明確指定的 Gateway、
+  原子性更新 YAML，最後換片。可能短暫中斷兩個 IP family 的連線；正式環境請使用
+  Console／Out-of-band 管理及維護時段。不會自動重開機。
+- 未指定的 IP family 不改寫 Guest 設定與 YAML。盡量保留原有 RA、SLAAC、
+  Link-local 設定；NetworkManager 的 IPv6 `auto` 依 RA 宣告使用 DHCPv6，切換
+  method 可能影響 RA 行為。驗證只確認位址及明確指定的預設路由存在，不證明 DHCP
+  租約來源、DNS 解析、外部可達性或所有舊 Runtime IP 都已消失。
+- `--config-only` 不直接修改 Guest，但預設仍重建 Seed，日後 Cloud-init 可能使用
+  新設定。搭配 `--no-seed-update` 才是純 YAML 更新。關機 VM 必須使用
+  `--config-only`。略過 Seed 更新可能使 Cloud-init 重新執行時讀到舊 IP。
+- Seed 僅重建 `network-config` 與 `seed.img`，保留 `user-data`、`meta-data`、
+  Instance ID 及原路徑。運行中以 `virsh change-media --live` 退出及插入唯讀
+  CD-ROM，不使用 `--force`。不執行 `cloud-init clean`。更新 Seed 不代表
+  Cloud-init 立即套用，Reinstall 則使用新的 YAML。
+- `show/list/check` 只比較目標 MAC 的實際全域 IP；`MATCH` 並非完整組態一致，
+  `UNKNOWN` 為無法觀察，`DHCP`／`UNMANAGED` 不代表 DHCP 租約或停用 stack。
+  `check` 回傳 1 為 mismatch、2 為靜態 IP unknown，其餘為 0。
+
+## 失敗復原
+
+Guest 備份或 NetworkManager 屬性快照保留於 `/var/backups/kvm-vm-ip/`。一般
+套用／驗證失敗會嘗試回復，但 QGA timeout、程式中止及回復失敗可能造成部分成功。
+Guest、YAML、Seed 並非跨系統原子交易。Seed 換片失敗會嘗試恢復舊媒體，失敗時
+保留回報的 `.ip-seed-*` 目錄。請從 Console 檢查 Guest、有效 YAML、Live XML、
+Seed 檔案與備份，確認後才重試；若 CD-ROM 未掛載，先確認原 Seed 路徑與保留檔案，
+再依 [英文復原說明](guest-ip.md#failure-handling) 手動插入。不得直接清除未確認的
+復原資料或鎖。此工具不會自動修正外部修改。複雜網路情境由管理員手動處理。
+
+目前為開發版本，離線測試已納入；正式環境使用前須完成
+[KVM 實機驗收清單](../tests/GUEST_IP_ACCEPTANCE.md)。

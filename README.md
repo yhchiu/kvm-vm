@@ -62,7 +62,7 @@ sudo ./install.sh
 ```
 
 This installs `/usr/local/sbin/kvm-vm`, the companion tools `kvm-vm-bridge`,
-`kvm-vm-check`, `kvm-vm-forward` and `kvm-vm-nat-ip`, built-in VM templates and their directories. Run it again
+`kvm-vm-check`, `kvm-vm-forward`, `kvm-vm-nat-ip` and `kvm-vm-ip`, built-in VM templates and their directories. Run it again
 to upgrade. The installer uses POSIX `sh` (no Bash required);
 `sudo sh ./install.sh` also works. The other setup scripts may still require Bash.
 
@@ -174,6 +174,7 @@ For running managed VMs, use `sudo kvm-vm maintenance apply web01 --profile bala
 | Create the host bridge that bridge mode needs | [Host bridge setup](docs/bridge-host.md) |
 | Forward host ports to a NAT VM via libvirt hooks | [NAT VM port forwarding (kvm-vm-forward)](docs/forward-nat.md) |
 | Switch a NAT VM between dynamic DHCP and a fixed IP | [NAT VM dynamic / fixed IP switching (kvm-vm-nat-ip)](docs/nat-ip.md) |
+| Change Bridge/Macvtap guest IPv4/IPv6 and saved configuration | [Guest IP maintenance (kvm-vm-ip)](docs/guest-ip.md) |
 | Audit the host and diagnose VM-to-SSD TRIM | [Host audit and TRIM diagnostics (kvm-vm-check)](docs/kvm-vm-check.md) |
 | Look up what a command does | [Command reference](docs/commands.md) |
 | Configure Prometheus metrics | [Prometheus exporter](docs/prometheus.md) |
