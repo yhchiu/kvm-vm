@@ -156,7 +156,7 @@ cached image never affects existing VMs.
 | `ipv4.address` | | Static only, with a prefix, such as `192.168.10.51/24`. |
 | `ipv4.gateway` | | Required for static. |
 | `ipv4.dns` | | List of DNS server addresses. |
-| `ipv6.method` | `disabled` | `dhcp` and `static` (with `address` and `gateway`) are also accepted. IPv6 values are passed to cloud-init without checks. |
+| `ipv6.method` | `disabled` | `dhcp` and `static` (with CIDR `address`, optional `gateway` and IPv6 `dns`) are accepted. Static IPv6 values are validated. `disabled` disables DHCPv6 provisioning, not the IPv6 stack. |
 
 cloud-init finds the guest's network card by its MAC address and renames it to
 `eth0`. The definition therefore works the same whether the image would call the

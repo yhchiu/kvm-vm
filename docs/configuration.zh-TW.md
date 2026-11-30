@@ -147,7 +147,7 @@ cloud_init:
 | `ipv4.address` | | 僅限靜態，需含前綴長度，例如 `192.168.10.51/24`。 |
 | `ipv4.gateway` | | 靜態時必填。 |
 | `ipv4.dns` | | DNS 伺服器位址清單。 |
-| `ipv6.method` | `disabled` | 也接受 `dhcp` 與 `static`（搭配 `address`、`gateway`）。IPv6 值會不經檢查直接交給 cloud-init。 |
+| `ipv6.method` | `disabled` | 也接受 `dhcp` 與 `static`（CIDR `address`、選用 `gateway` 與 IPv6 `dns`）。靜態 IPv6 會進行驗證；`disabled` 只代表不使用 DHCPv6 初始化，不代表停用 IPv6 stack。 |
 
 cloud-init 以 MAC 位址找出 guest 的網卡並改名為 `eth0`，因此無論映像檔原本把網卡命名為 `ens3`、`enp1s0` 或其他名稱，定義檔都一樣適用。
 

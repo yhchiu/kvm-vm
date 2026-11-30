@@ -744,6 +744,28 @@ def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False) -> Dic
                 f"Static IPv4 address ({iface.ip}) cannot be the network or broadcast address of {iface.network}"
             )
 
+    ipv6 = network.get("ipv6") or {"method": "disabled"}
+    if not isinstance(ipv6, dict) or ipv6.get("method", "disabled") not in {"dhcp", "static", "disabled"}:
+        raise KVMError("network.ipv6.method must be dhcp, static, or disabled")
+    if ipv6.get("method") == "static":
+        try:
+            address6 = ipv6["address"]
+            if not isinstance(address6, str) or "/" not in address6:
+                raise ValueError("CIDR prefix required")
+            iface6 = ipaddress.IPv6Interface(address6)
+            gateway6 = ipaddress.IPv6Address(ipv6["gateway"]) if ipv6.get("gateway") else None
+            dns6 = ipv6.get("dns", [])
+            if not isinstance(dns6, list):
+                raise ValueError("DNS must be a list")
+            for entry in dns6:
+                ipaddress.IPv6Address(entry)
+            if iface6.ip.is_unspecified or iface6.ip.is_multicast or iface6.ip.is_loopback or iface6.ip.is_link_local:
+                raise ValueError("Invalid static IPv6 host address")
+            if gateway6 and (gateway6 == iface6.ip or gateway6.is_unspecified or gateway6.is_multicast or gateway6.is_loopback):
+                raise ValueError("Invalid IPv6 gateway")
+        except (KeyError, ValueError, TypeError) as exc:
+            raise KVMError(f"Invalid IPv6 configuration: {exc}") from exc
+
     user = ci.get("user", "admin")
     if not re.match(r"^[a-z_][a-z0-9_-]*[$]?$", user):
         raise KVMError(f"Invalid cloud_init.user: {user}")
@@ -803,7 +825,7 @@ def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False) -> Dic
             "model": model,
             "mac": mac,
             "ipv4": ipv4,
-            "ipv6": network.get("ipv6", {"method": "disabled"}),
+            "ipv6": ipv6,
         },
         "cloud_init": {
             "user": user,
@@ -1819,6 +1841,42 @@ subprocess.run(["usermod", "-U", sys.argv[1]], check=True)
 """
 
 
+def cloud_network_data(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Render provisioning network data without resetting instance identity."""
+    mac = cfg["network"]["mac"].lower()
+    ipv4 = cfg["network"]["ipv4"]
+    ipv6 = cfg["network"].get("ipv6") or {"method": "disabled"}
+    eth: Dict[str, Any] = {
+        "match": {"macaddress": mac},
+        "set-name": "eth0",
+    }
+    if ipv4.get("method", "dhcp") == "dhcp":
+        eth["dhcp4"] = True
+    elif ipv4.get("method") == "static":
+        eth["dhcp4"] = False
+        eth["addresses"] = [ipv4["address"]]
+        eth["routes"] = [{"to": "0.0.0.0/0", "via": ipv4["gateway"]}]
+        if ipv4.get("dns"):
+            eth["nameservers"] = {"addresses": list(ipv4["dns"])}
+    else:
+        eth["dhcp4"] = False
+
+    if ipv6.get("method", "disabled") == "dhcp":
+        eth["dhcp6"] = True
+    elif ipv6.get("method") == "static":
+        eth["dhcp6"] = False
+        if ipv6.get("address"):
+            eth.setdefault("addresses", []).append(ipv6["address"])
+        if ipv6.get("gateway"):
+            eth.setdefault("routes", []).append({"to": "::/0", "via": ipv6["gateway"]})
+    else:
+        eth["dhcp6"] = False
+
+    if ipv6.get("dns") and ipv6.get("method") == "static":
+        eth.setdefault("nameservers", {}).setdefault("addresses", []).extend(ipv6["dns"])
+    return {"version": 2, "ethernets": {"eth0": eth}}
+
+
 def make_cloud_files(cfg: Dict[str, Any], source_def_dir: Path, *, reset_ssh_port: bool = False,
                      password_hash: Optional[str] = None, new_directory: bool = False) -> Tuple[Path, Path, Path, str]:
     if cfg["cloud_init"].get("console_password") and not password_hash:
@@ -1837,7 +1895,6 @@ def make_cloud_files(cfg: Dict[str, Any], source_def_dir: Path, *, reset_ssh_por
 
     if cfg["network"]["mac"] == "auto":
         cfg["network"]["mac"] = generate_mac()
-    mac = cfg["network"]["mac"].lower()
 
     keys = resolve_ssh_keys(cfg["cloud_init"]["ssh_authorized_keys"], source_def_dir)
     user = cfg["cloud_init"]["user"]
@@ -1894,35 +1951,7 @@ def make_cloud_files(cfg: Dict[str, Any], source_def_dir: Path, *, reset_ssh_por
     meta_data = cdir / "meta-data"
     meta_data.write_text(yaml.safe_dump({"instance-id": instance_id, "local-hostname": name, "dsmode": "local"}, sort_keys=False), encoding="utf-8")
 
-    ipv4 = cfg["network"]["ipv4"]
-    ipv6 = cfg["network"].get("ipv6") or {"method": "disabled"}
-    eth: Dict[str, Any] = {
-        "match": {"macaddress": mac},
-        "set-name": "eth0",
-    }
-    if ipv4.get("method", "dhcp") == "dhcp":
-        eth["dhcp4"] = True
-    elif ipv4.get("method") == "static":
-        eth["dhcp4"] = False
-        eth["addresses"] = [ipv4["address"]]
-        eth["routes"] = [{"to": "0.0.0.0/0", "via": ipv4["gateway"]}]
-        if ipv4.get("dns"):
-            eth["nameservers"] = {"addresses": ipv4["dns"]}
-    else:
-        eth["dhcp4"] = False
-
-    if ipv6.get("method", "disabled") == "dhcp":
-        eth["dhcp6"] = True
-    elif ipv6.get("method") == "static":
-        eth["dhcp6"] = False
-        if ipv6.get("address"):
-            eth.setdefault("addresses", []).append(ipv6["address"])
-        if ipv6.get("gateway"):
-            eth.setdefault("routes", []).append({"to": "::/0", "via": ipv6["gateway"]})
-    else:
-        eth["dhcp6"] = False
-
-    network_data = {"version": 2, "ethernets": {"eth0": eth}}
+    network_data = cloud_network_data(cfg)
     network_config = cdir / "network-config"
     network_config.write_text(yaml.safe_dump(network_data, sort_keys=False), encoding="utf-8")
 
@@ -4531,12 +4560,12 @@ def maintenance_agent_call(name: str, request: Dict[str, Any], deadline: float) 
         raise KVMError(f"Invalid guest agent response for {name}: {exc}") from exc
 
 
-def maintenance_guest_exec(name: str, script: str, *, mutate: bool = False) -> str:
+def maintenance_guest_exec(name: str, script: str, *, mutate: bool = False, timeout_seconds: int = 60) -> str:
     """Run a bounded guest command and require a complete successful result."""
-    deadline = time.monotonic() + 85
+    deadline = time.monotonic() + timeout_seconds + 25
     # Also bound runtime inside the guest; host RPC timeout alone cannot kill
     # a guest process. flock prevents overlapping live policy changes.
-    argv = ["--kill-after=5s", "60s"]
+    argv = ["--kill-after=5s", f"{timeout_seconds}s"]
     if mutate:
         argv += ["flock", "-n", "/run/kvm-vm-maintenance.lock"]
     argv += ["/bin/sh", "-c", script]
