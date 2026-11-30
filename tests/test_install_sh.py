@@ -34,6 +34,7 @@ def installer(tmp_path, request):
     shutil.copy2(ROOT / "tools/kvm-vm-check", source / "tools/kvm-vm-check")
     shutil.copy2(ROOT / "tools/kvm-vm-forward", source / "tools/kvm-vm-forward")
     shutil.copy2(ROOT / "tools/kvm-vm-nat-ip", source / "tools/kvm-vm-nat-ip")
+    shutil.copy2(ROOT / 'tools/kvm-vm-ip', source / 'tools/kvm-vm-ip')
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     (bin_dir / 'dirname').symlink_to(dirname)
@@ -66,7 +67,7 @@ def installer(tmp_path, request):
                'TEST_UID': uid, 'INSTALL_STATUS': install_status,
                'RESTORECON_STATUS': restorecon_status, 'TEST_ROOT': str(tmp_path),
                'REAL_INSTALL': real_install, 'REAL_STAT': real_stat}
-        for name in ('PREFIX', 'DEST', 'BRIDGE_DEST', 'CHECK_DEST', 'FORWARD_DEST', 'NAT_IP_DEST',
+        for name in ('PREFIX', 'DEST', 'BRIDGE_DEST', 'CHECK_DEST', 'FORWARD_DEST', 'NAT_IP_DEST', 'IP_DEST',
                      'EUID', 'BASH_ENV', 'ENV',
                      'KVM_VM_DEF_DIR', 'KVM_VM_FORWARD_DIR', 'KVM_VM_TEMPLATE_DIR',
                      'KVM_VM_BUILTIN_TEMPLATE_DIR'):
@@ -94,6 +95,7 @@ def test_default_install(installer):
         'install', '-Dm0755', str(source / 'tools/kvm-vm-check'), '/usr/local/sbin/kvm-vm-check',
         'install', '-Dm0755', str(source / 'tools/kvm-vm-forward'), '/usr/local/sbin/kvm-vm-forward',
         'install', '-Dm0755', str(source / 'tools/kvm-vm-nat-ip'), '/usr/local/sbin/kvm-vm-nat-ip',
+        'install', '-Dm0755', str(source / 'tools/kvm-vm-ip'), '/usr/local/sbin/kvm-vm-ip',
         *[arg for directory in ('definitions', 'forwards', 'local', 'builtin')
           for arg in ('install', '-d', '-m0755', str(source.parent / directory))],
         *[arg for file in sorted((source / 'examples').glob('*.yaml'))
@@ -108,6 +110,7 @@ def test_default_install(installer):
     assert 'Run: kvm-vm-check --help' in result.stdout
     assert 'Run: kvm-vm-forward --help' in result.stdout
     assert 'Run: kvm-vm-nat-ip --help' in result.stdout
+    assert 'Run: kvm-vm-ip --help' in result.stdout
     assert sorted(p.name for p in (source.parent / 'builtin').iterdir()) == sorted(p.name for p in (source / 'examples').glob('*.yaml'))
 
 

@@ -1,0 +1,682 @@
+#!/usr/bin/env python3
+"""Maintain a managed Bridge/Macvtap VM's IP without a new service."""
+from __future__ import annotations
+
+import argparse
+import copy
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import logging
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+# Use the exact same lifecycle, conflict and provisioning helpers as kvm-vm.
+HERE = Path(__file__).resolve().parent
+CORE = Path(os.environ.get('KVM_VM_CORE', str(HERE / 'kvm-vm')))
+if not CORE.is_file() and HERE.name == 'tools' and 'KVM_VM_CORE' not in os.environ:
+    CORE = HERE.parent / 'kvm-vm'
+if not CORE.is_absolute() or not CORE.is_file():
+    sys.exit('ERROR: kvm-vm core not found; install beside kvm-vm or set KVM_VM_CORE to its absolute path')
+loader = importlib.machinery.SourceFileLoader('kvm_vm_ip_core', str(CORE))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+core = importlib.util.module_from_spec(spec)
+loader.exec_module(core)
+yaml = core.yaml
+Error = core.KVMError
+
+
+def family_update(old, family, value, gateway, dns):
+    result = copy.deepcopy(old)
+    if value is not None:
+        if value == 'dhcp':
+            result = {'method': 'dhcp'}
+        else:
+            if '/' not in value:
+                raise Error('Static addresses require a CIDR prefix')
+            result.update(method='static', address=value)
+    if gateway is not None:
+        if gateway == 'none':
+            result.pop('gateway', None)
+        else:
+            result['gateway'] = gateway
+    if dns is not None:
+        result['dns'] = [] if dns == 'none' else dns.split(',')
+    if result.get('method') != 'static':
+        if gateway is not None or dns is not None:
+            raise Error('Gateway/DNS overrides require a static address')
+        return result
+    try:
+        addr = ipaddress.ip_interface(result['address'])
+        gw = ipaddress.ip_address(result['gateway']) if result.get('gateway') else None
+        names = [ipaddress.ip_address(x.strip()) for x in result.get('dns', [])]
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise Error(f'Invalid IPv{family} configuration: {exc}') from exc
+    if '/' not in str(result['address']):
+        raise Error('Static addresses require a CIDR prefix')
+    if addr.version != family or (gw and gw.version != family) or any(x.version != family for x in names):
+        raise Error(f'Expected IPv{family} addresses')
+    if addr.ip.is_unspecified or addr.ip.is_multicast or addr.ip.is_loopback or addr.ip.is_link_local:
+        raise Error('Static address must not be unspecified, multicast, loopback or link-local')
+    if family == 4 and (not gw or (addr.network.prefixlen < 31 and addr.ip in (addr.network.network_address, addr.network.broadcast_address))):
+        raise Error('IPv4 requires a gateway and usable host address')
+    if gw and (gw == addr.ip or gw.is_unspecified or gw.is_multicast or gw.is_loopback):
+        raise Error('Invalid gateway')
+    result['address'] = str(addr)
+    if gw:
+        result['gateway'] = str(gw)
+    if 'dns' in result:
+        result['dns'] = [str(x) for x in names]
+    return result
+
+
+def desired_definition(cfg, args):
+    desired = copy.deepcopy(cfg)
+    changes = {}
+    for family in (4, 6):
+        value = getattr(args, f'ipv{family}')
+        gateway = getattr(args, f'gateway{family}')
+        dns = getattr(args, f'dns{family}')
+        if any(x is not None for x in (value, gateway, dns)):
+            key = f'ipv{family}'
+            old = cfg['network'].get(key, {'method': 'disabled'})
+            changes[key] = family_update(old, family, value, gateway, dns)
+            if value and value != 'dhcp' and gateway is None and old.get('method') == 'static' and old.get('gateway'):
+                old_net = ipaddress.ip_interface(old['address']).network
+                new_net = ipaddress.ip_interface(changes[key]['address']).network
+                old_gw = ipaddress.ip_address(old['gateway'])
+                if old_gw in old_net and old_gw not in new_net:
+                    raise Error(f'IPv{family} address crosses the gateway subnet; specify --gateway{family}')
+            desired['network'][key] = changes[key]
+    if not changes:
+        raise Error('Specify at least one IPv4/IPv6 setting')
+    return desired, changes
+
+
+def xml(name, inactive=False):
+    return ET.fromstring(core.output(['virsh', '-c', core.LIBVIRT_URI, 'dumpxml', name] + (['--inactive'] if inactive else [])))
+
+
+def validate_nic(root, network):
+    interfaces = root.findall('./devices/interface')
+    if len(interfaces) != 1:
+        raise Error('Only a single virtual NIC is supported')
+    nic = interfaces[0]
+    source, mac = nic.find('source'), nic.find('mac')
+    mode = network['mode']
+    expected = ('bridge', 'bridge', network['bridge']) if mode == 'bridge' else ('direct', 'dev', network['parent'])
+    if (nic.get('type') != expected[0] or source is None or source.get(expected[1]) != expected[2]
+            or mac is None or mac.get('address', '').lower() != network['mac'].lower()):
+        raise Error('Domain NIC differs from the saved definition; inspect virsh dumpxml first')
+    if mode == 'macvtap' and source.get('mode') != 'bridge':
+        raise Error('Unexpected Macvtap mode')
+
+
+def seed_target(root, seed):
+    matches = []
+    for disk in root.findall('./devices/disk[@device="cdrom"]'):
+        source, target = disk.find('source'), disk.find('target')
+        if source is not None and source.get('file') == str(seed) and target is not None and target.get('dev'):
+            if disk.find('readonly') is None:
+                raise Error('Expected a read-only cloud-init CD-ROM')
+            matches.append(target.get('dev'))
+    if len(matches) != 1:
+        raise Error('Expected exactly one managed cloud-init CD-ROM')
+    return matches[0]
+
+
+def target(name):
+    path, cfg = core.maintenance_target(name, operation='IP maintenance')
+    if cfg['network']['mode'] not in ('bridge', 'macvtap'):
+        raise Error('Only Bridge/Macvtap VMs are supported; use kvm-vm-nat-ip for NAT')
+    return path, cfg
+
+
+def agent(name, mac, changes=None, apply=False):
+    payload = json.dumps({'mac': mac, 'changes': changes or {}, 'apply': apply})
+    command = 'exec python3 -c ' + shlex.quote(GUEST_SCRIPT) + ' ' + shlex.quote(payload)
+    return json.loads(core.maintenance_guest_exec(name, command, mutate=apply, timeout_seconds=180 if changes else 60))
+
+
+def media(name, target_dev, *args):
+    core.run(['virsh', '-c', core.LIBVIRT_URI, 'change-media', name, target_dev, *args, '--live'], capture=True, timeout=20)
+
+
+def prepare_seed(name, desired, roots):
+    state = core.load_state(name)
+    directory = core.CLOUD_DIR / name
+    seed = directory / 'seed.img'
+    files = [seed, directory / 'network-config', directory / 'user-data', directory / 'meta-data']
+    if (state.get('seed') != str(seed) or directory.is_symlink() or
+            any(p.is_symlink() or not p.is_file() for p in files)):
+        raise Error('Managed cloud-init files missing or unexpected')
+    metadata = yaml.safe_load(files[3].read_text())
+    if not isinstance(metadata, dict) or metadata.get('instance-id') != state.get('instance_id') or not state.get('instance_id'):
+        raise Error('Cloud-init instance ID differs from state')
+    targets = [seed_target(root, seed) for root in roots]
+    if len(set(targets)) != 1:
+        raise Error('Live and persistent seed targets differ')
+    core.require_cloud_seed_generator()
+    return directory, targets[0]
+
+
+def stage_seed(directory, desired):
+    stage = Path(tempfile.mkdtemp(prefix='.ip-seed-', dir=directory))
+    try:
+        config = stage / 'network-config'
+        config.write_text(yaml.safe_dump(core.cloud_network_data(desired), sort_keys=False))
+        core.create_cloud_seed(stage / 'seed.img', directory / 'user-data', directory / 'meta-data', config)
+        if not (stage / 'seed.img').is_file() or not (stage / 'seed.img').stat().st_size:
+            raise Error('Seed generator produced no image')
+        for name in ('seed.img', 'network-config'):
+            old = (directory / name).stat()
+            os.chown(stage / name, old.st_uid, old.st_gid)
+            os.chmod(stage / name, old.st_mode & 0o777)
+        return stage
+    except BaseException:
+        shutil.rmtree(stage)
+        raise
+
+
+def install_seed(name, directory, target_dev, stage, running):
+    """Keep the canonical source path; eject live before replacing its inode."""
+    seed = directory / 'seed.img'
+    config = directory / 'network-config'
+    old_seed, old_config = stage / 'old-seed.img', stage / 'old-network-config'
+    # Hard link preserves the old inode, owner and label for recovery.
+    os.link(seed, old_seed)
+    os.link(config, old_config)
+    ejected = replaced = False
+    try:
+        if running:
+            media(name, target_dev, '--eject')
+            ejected = True
+        os.replace(stage / 'seed.img', seed)
+        replaced = True
+        core.restore_selinux([seed])
+        if running:
+            media(name, target_dev, '--insert', str(seed))
+            seed_target(xml(name), seed)
+        os.replace(stage / 'network-config', config)
+    except BaseException as exc:
+        # A failed/timed-out media RPC may nevertheless have changed the guest.
+        # Do not discard the old media until live XML has been inspected.
+        try:
+            if running:
+                live = xml(name)
+                disk = next(d for d in live.findall('./devices/disk[@device="cdrom"]') if d.find('target') is not None and d.find('target').get('dev') == target_dev)
+                attached = disk.find('source')
+                if attached is not None and attached.get('file'):
+                    if attached.get('file') != str(seed):
+                        raise Error('Unexpected live CD-ROM source')
+                    if replaced:
+                        media(name, target_dev, '--eject')
+                    else:
+                        ejected = False
+                else:
+                    ejected = True
+            if replaced:
+                os.replace(old_seed, seed)
+                core.restore_selinux([seed])
+                ejected = running
+            if running and ejected:
+                media(name, target_dev, '--insert', str(seed))
+                seed_target(xml(name), seed)
+            os.replace(old_config, config)
+        except BaseException as rollback:
+            raise Error(f'Seed recovery incomplete; preserve {stage}, inspect CD-ROM and files: {rollback}') from exc
+        raise Error(f'Seed update failed; original media restored. Guest/YAML may already be updated: {exc}') from exc
+
+
+def observe(name, cfg):
+    try:
+        result = agent(name, cfg['network']['mac']) if core.domain_state(name) == 'running' else None
+    except (Error, OSError, ValueError, subprocess.SubprocessError):
+        result = None
+    rows = {}
+    for family in (4, 6):
+        key = f'ipv{family}'
+        configured = cfg['network'].get(key, {'method': 'disabled'})
+        addresses = None if result is None else [x for x in result['addresses'] if ipaddress.ip_interface(x).version == family]
+        status = 'DHCP' if configured.get('method') == 'dhcp' else 'UNMANAGED'
+        if configured.get('method') == 'static':
+            status = 'UNKNOWN' if addresses is None else ('MATCH' if str(ipaddress.ip_interface(configured['address'])) in addresses else 'MISMATCH')
+        rows[key] = {'configured': configured, 'observed': addresses, 'status': status}
+    return {'name': name, 'mode': cfg['network']['mode'], **rows}
+
+
+def report(args):
+    names = [args.name] if getattr(args, 'name', None) else sorted(p.stem for p in core.DEF_DIR.glob('*.yaml'))
+    results = []
+    for name in names:
+        if not getattr(args, 'name', None):
+            if not core.NAME_RE.fullmatch(name):
+                continue
+            state = core.load_state(name)
+            if not isinstance(state, dict) or state.get('managed_by') != 'kvm-vm':
+                continue
+            raw = core.yaml_load(core.DEF_DIR / (name + '.yaml'))
+            if raw.get('network', {}).get('mode') not in ('bridge', 'macvtap'):
+                continue
+        _, cfg = target(name)
+        results.append(observe(name, cfg))
+    if args.json:
+        print(json.dumps(results if not getattr(args, 'name', None) else results[0], indent=2))
+    else:
+        for item in results:
+            for key in ('ipv4', 'ipv6'):
+                row = item[key]
+                print(f"{item['name']} {item['mode']} {key}: {row['configured'].get('address', row['configured'].get('method'))} -> {', '.join(row['observed']) if row['observed'] is not None else '?'} [{row['status']}]")
+    if args.command == 'check':
+        return 1 if any(row[key]['status'] == 'MISMATCH' for row in results for key in ('ipv4', 'ipv6')) else (2 if any(row[key]['status'] == 'UNKNOWN' for row in results for key in ('ipv4', 'ipv6')) else 0)
+    return 0
+
+
+@core.lifecycle_exclusive
+def change(args):
+    name = args.name
+    if core.LIBVIRT_URI not in ("qemu:///system", "qemu:///session"):
+        raise Error("IP maintenance requires a local QEMU connection")
+    path, cfg = target(name)
+    desired, changes = desired_definition(cfg, args)
+    state = core.domain_state(name)
+    if state not in ('running', 'shut off'):
+        raise Error(f'Unsupported domain state: {state}')
+    running = state == 'running'
+    if not running and not args.config_only:
+        raise Error('Guest must be running, or use --config-only')
+    roots = [xml(name, True)] + ([xml(name)] if running else [])
+    for root in roots:
+        validate_nic(root, cfg['network'])
+    core.check_recovery_metadata(name)
+    core.check_disk_jobs(name)
+    # Validate the entire effective network without applying environment overrides.
+    for f in (4, 6):
+        section = desired["network"].get(f"ipv{f}", {"method": "disabled"})
+        if section.get("method") not in ("dhcp", "static", "disabled"):
+            raise Error(f"Invalid IPv{f} method")
+        if section.get("method") == "static":
+            family_update(section, f, None, None, None)
+    core.check_local_ip_conflicts(desired)
+    seed_info = None if args.no_seed_update else prepare_seed(name, desired, roots)
+    if not args.config_only:
+        preview = agent(name, cfg['network']['mac'], changes)
+        print('Guest backend:', preview['backend'])
+        print('Observed addresses:', ', '.join(preview['addresses']) or '(none)')
+        print('Warning: applying network settings may interrupt connections, including the other IP family.')
+    for key, value in changes.items():
+        print(f'{key}: {cfg["network"].get(key)} -> {value}')
+    print('Guest:', 'not directly modified' if args.config_only else 'update persistent configuration and verify runtime')
+    if args.config_only and seed_info:
+        print('Warning: cloud-init may consume the new seed on a future boot; guest changes are not verified.')
+    print('Seed:', 'unchanged' if not seed_info else 'rebuild, preserve instance ID' + (' and exchange live CD-ROM' if running else ''))
+    if args.dry_run:
+        return 0
+    if not args.yes:
+        if not sys.stdin.isatty() or input(f'Change IP configuration of {name}? [y/N] ').strip().lower() not in ('y', 'yes'):
+            raise Error('Cancelled; use --yes for non-interactive operation')
+    stage = stage_seed(seed_info[0], desired) if seed_info else None
+    try:
+        if not args.config_only:
+            result = agent(name, cfg['network']['mac'], changes, apply=True)
+            print("Guest verified:", ", ".join(result["addresses"]))
+            if result.get("backup"):
+                print("Guest backup:", result["backup"])
+        core.save_effective_definition(path, desired)
+        print('Saved definition:', path)
+        if stage:
+            install_seed(name, *seed_info, stage, running)
+            print('Cloud-init seed updated; instance ID unchanged')
+    except BaseException:
+        print('ERROR: Operation may be partially applied. Inspect guest, YAML and seed; retry intended settings or use --config-only after verifying the guest. No automatic reboot.', file=sys.stderr)
+        if stage:
+            print(f'Seed staging/recovery files retained: {stage}', file=sys.stderr)
+        raise
+    else:
+        if stage:
+            shutil.rmtree(stage)
+    return 0
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--version', action='version', version='kvm-vm-ip 0.1.0 (development)')
+    sp = p.add_subparsers(dest='command', required=True)
+    for command in ('show', 'list', 'check'):
+        q = sp.add_parser(command)
+        if command != 'list':
+            q.add_argument('name', nargs='?' if command == 'check' else None)
+        q.add_argument('--json', action='store_true')
+        q.set_defaults(func=report)
+    q = sp.add_parser('set')
+    q.add_argument('name')
+    v4 = q.add_mutually_exclusive_group()
+    v4.add_argument('--ipv4', '--ip', help='Static IPv4/CIDR or dhcp')
+    v4.add_argument('--dhcp', action='store_const', const='dhcp', dest='ipv4')
+    q.add_argument('--ipv6', help='Static IPv6/CIDR or dhcp')
+    q.add_argument('--gateway4', '--gateway', dest='gateway4')
+    q.add_argument('--gateway6')
+    q.add_argument('--dns4', '--dns', dest='dns4')
+    q.add_argument('--dns6')
+    for flag, help_text in [('config-only', 'Update saved definition and seed, not guest OS'), ('no-seed-update', 'Leave cloud-init files and CD-ROM unchanged'), ('dry-run', 'Read-only preflight and preview'), ('yes', 'Skip confirmation')]:
+        q.add_argument('--' + flag, action='store_true', help=help_text)
+    q.set_defaults(func=change)
+    return p
+
+
+def main():
+    logging.basicConfig(format='%(levelname)s: %(message)s', level=logging.INFO)
+    args = parser().parse_args()
+    try:
+        if args.command == 'set' and os.geteuid() != 0:
+            raise Error('Run IP maintenance as root')
+        return args.func(args)
+    except (Error, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, ET.ParseError, yaml.YAMLError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+# Fixed-purpose guest code. No user-provided shell commands or filenames.
+GUEST_SCRIPT = r'''
+import ipaddress as ip
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+os.environ['LC_ALL'] = 'C'
+request = json.loads(sys.argv[1])
+changes = request['changes']
+
+
+def run(*argv):
+    return subprocess.check_output(argv, text=True, stderr=subprocess.STDOUT, timeout=25).strip()
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def addresses():
+    items = json.loads(run('ip', '-j', 'address', 'show', 'dev', nic))[0]['addr_info']
+    return [str(ip.ip_interface(x['local'] + '/' + str(x['prefixlen']))) for x in items
+            if x.get('scope') == 'global' and not x.get('tentative') and not x.get('dadfailed')]
+
+
+def verify():
+    # DHCP convergence and IPv6 DAD are asynchronous. This verifies addresses
+    # and explicit default gateways, not remote reachability or DHCP leases.
+    deadline = time.monotonic() + 12
+    while True:
+        actual = addresses()
+        valid = True
+        for key, cfg in changes.items():
+            family = int(key[-1])
+            matching = [a for a in actual if ip.ip_interface(a).version == family]
+            if cfg['method'] == 'static':
+                valid &= str(ip.ip_interface(cfg['address'])) in matching
+                if cfg.get('gateway'):
+                    routes = json.loads(run('ip', '-j', '-' + str(family), 'route', 'show', 'default', 'dev', nic))
+                    valid &= any(r.get('gateway') == cfg['gateway'] for r in routes)
+            else:
+                valid &= bool(matching)
+        if valid:
+            return actual
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Expected address/default route not observed')
+        time.sleep(0.5)
+
+
+def family(value):
+    return ip.ip_interface(value).version
+
+
+def safe_file(path):
+    require(path.is_file() and not path.is_symlink(), 'Unsupported network configuration file')
+    return path.read_text()
+
+
+def write(path, content):
+    # Atomic replacement preserving permissions and ownership.
+    st = path.stat()
+    fd, tmp = tempfile.mkstemp(prefix='.kvm-vm-ip-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            os.fchown(stream.fileno(), st.st_uid, st.st_gid)
+            os.fchmod(stream.fileno(), st.st_mode & 0o777)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        if shutil.which('restorecon'):
+            run('restorecon', str(path))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def backup_directory():
+    folder = Path('/var/backups/kvm-vm-ip')
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(not folder.is_symlink() and folder.stat().st_uid == 0 and not folder.stat().st_mode & 0o077, 'Unsafe backup directory')
+    return Path(tempfile.mkdtemp(prefix='network-', dir=folder))
+
+
+def backup_file(path):
+    saved = backup_directory() / path.name
+    shutil.copy2(path, saved)
+    return str(saved)
+
+
+def netplan_plan():
+    import yaml
+    paths = sorted({p for d in ('/etc/netplan', '/run/netplan', '/lib/netplan') for p in Path(d).glob('*.yaml')})
+    require(len(paths) == 1 and paths[0] == Path('/etc/netplan/50-cloud-init.yaml'), 'Only a single cloud-init Netplan file is supported')
+    path = paths[0]
+    old = safe_file(path)
+    data = yaml.safe_load(old)
+    network = data['network']
+    require(set(network) <= {'version', 'renderer', 'ethernets'} and len(network['ethernets']) == 1, 'Complex Netplan topology')
+    key, eth = next(iter(network['ethernets'].items()))
+    match = eth.get('match', {})
+    require((match.get('macaddress', '').lower() == request['mac'].lower() and eth.get('set-name', nic) == nic) or (not match and key == nic), 'Netplan NIC mismatch')
+    require(set(eth) <= {'match', 'set-name', 'renderer', 'dhcp4', 'dhcp6', 'addresses', 'routes', 'gateway4', 'gateway6', 'nameservers', 'accept-ra', 'link-local', 'optional', 'mtu', 'dhcp4-overrides', 'dhcp6-overrides', 'ipv6-privacy', 'ipv6-address-generation'}, 'Complex Netplan configuration')
+    for key, cfg in changes.items():
+        f = int(key[-1]); static = cfg['method'] == 'static'
+        addrs = eth.get('addresses', [])
+        require(all(isinstance(a, str) for a in addrs), 'Complex Netplan addresses')
+        require(sum(family(a) == f for a in addrs) <= 1, 'Multiple static addresses in target family')
+        addrs = [a for a in addrs if family(a) != f]
+        if static:
+            addrs.append(cfg['address'])
+        if addrs:
+            eth['addresses'] = addrs
+        else:
+            eth.pop('addresses', None)
+        eth['dhcp' + str(f)] = not static
+        routes = eth.get('routes', [])
+        kept = []
+        for route in routes:
+            require(isinstance(route, dict) and 'via' in route, 'Complex Netplan route')
+            if family(route['via']) == f and route.get('to') in ('default', '0.0.0.0/0', '::/0'):
+                require(set(route) <= {'to', 'via'}, 'Custom default route; use --config-only')
+            else:
+                kept.append(route)
+        eth.pop('gateway' + str(f), None)
+        if static and cfg.get('gateway'):
+            kept.append({'to': '0.0.0.0/0' if f == 4 else '::/0', 'via': cfg['gateway']})
+        if kept:
+            eth['routes'] = kept
+        else:
+            eth.pop('routes', None)
+        names = eth.get('nameservers', {})
+        dns = [a for a in names.get('addresses', []) if family(a) != f]
+        if static:
+            dns += cfg.get('dns', [])
+        if dns:
+            names['addresses'] = dns
+        else:
+            names.pop('addresses', None)
+        if names:
+            eth['nameservers'] = names
+        else:
+            eth.pop('nameservers', None)
+    new = '# Managed network configuration (kvm-vm-ip)\n' + yaml.safe_dump(data, sort_keys=False)
+    return path, old, new
+
+
+def ifupdown_plan():
+    path = Path('/etc/network/interfaces.d/50-cloud-init')
+    old = safe_file(path)
+    # Only cloud-init's simple generated stanzas; preserve other families,
+    # comments, and unrelated lines. No arbitrary hooks or competing stanzas.
+    main = safe_file(Path('/etc/network/interfaces'))
+    require(any(line.strip() in ('source /etc/network/interfaces.d/*', 'source-directory /etc/network/interfaces.d') for line in main.splitlines()), 'Cloud-init ifupdown file not included')
+    for other in [Path('/etc/network/interfaces')] + list(path.parent.glob('*')):
+        if other == path or not other.is_file():
+            continue
+        require(not re.search(r'^\s*iface\s+' + re.escape(nic) + r'\s', other.read_text(), re.M), 'Competing ifupdown stanza')
+    require(nic in run('ifquery', '--list').splitlines(), 'Interface not configured by ifupdown')
+    lines = old.splitlines(keepends=True)
+    for key, cfg in changes.items():
+        f = int(key[-1]); kind = 'inet' if f == 4 else 'inet6'
+        pattern = r'^\s*iface\s+' + re.escape(nic) + r'\s+' + kind + r'\s+(\S+)\s*$'
+        starts = [i for i, line in enumerate(lines) if re.match(pattern, line)]
+        require(len(starts) <= 1, 'Multiple ifupdown stanzas')
+        preserved = []
+        if starts:
+            start = starts[0]; end = start + 1
+            require(re.match(pattern, lines[start]).group(1) in ('static', 'dhcp', 'auto', 'manual'), 'Unsupported ifupdown method')
+            while end < len(lines) and (lines[end].startswith((' ', '\t')) or not lines[end].strip()):
+                line = lines[end].strip()
+                if line and not line.startswith('#'):
+                    prop = line.split()[0]
+                    require(prop in ('address', 'netmask', 'gateway', 'dns-nameservers', 'accept_ra', 'autoconf'), 'Custom ifupdown option: ' + prop)
+                    if prop in ('accept_ra', 'autoconf'):
+                        preserved.append(lines[end])
+                end += 1
+        else:
+            start = end = len(lines)
+            if lines and not lines[-1].endswith('\n'):
+                lines[-1] += '\n'
+        method = cfg['method']
+        new = ['\niface %s %s %s\n' % (nic, kind, method)] + preserved
+        if method == 'static':
+            new.append('    address ' + cfg['address'] + '\n')
+            if cfg.get('gateway'):
+                new.append('    gateway ' + cfg['gateway'] + '\n')
+            if cfg.get('dns'):
+                new.append('    dns-nameservers ' + ' '.join(cfg['dns']) + '\n')
+        lines[start:end] = new
+    return path, old, ''.join(lines)
+
+
+def nm_plan():
+    rows = run('nmcli', '-t', '-e', 'no', '-f', 'UUID,DEVICE', 'connection', 'show', '--active').splitlines()
+    ids = [line.split(':', 1)[0] for line in rows if line.endswith(':' + nic)]
+    require(len(ids) == 1 and re.fullmatch(r'[0-9a-fA-F-]{36}', ids[0]), 'Expected one active NetworkManager profile')
+    uuid = ids[0]
+    def get(prop):
+        return run('nmcli', '-g', prop, '-e', 'no', 'connection', 'show', 'uuid', uuid)
+    require(get('connection.type') == '802-3-ethernet' and not get('connection.master'), 'Complex NetworkManager profile')
+    old, new = {}, {}
+    for key, cfg in changes.items():
+        for prop in ('method', 'addresses', 'gateway', 'dns'):
+            old[key + '.' + prop] = get(key + '.' + prop)
+        require(not get(key + '.routes') and not get(key + '.routing-rules'), 'Custom NetworkManager routes')
+        require(get(key + '.never-default') != 'yes' or not cfg.get('gateway'), 'Profile disallows default route')
+        require(len(old[key + '.addresses'].split(',')) <= 1 and '\n' not in old[key + '.addresses'], 'Multiple static addresses')
+        method = old[key + '.method']
+        require(method in ('auto', 'manual', 'dhcp', 'disabled', 'ignore', 'link-local'), 'Unsupported NetworkManager method')
+        if cfg['method'] == 'static':
+            # Preserve RA/SLAAC when already in automatic IPv6 mode.
+            new[key + '.method'] = 'auto' if key == 'ipv6' and method == 'auto' else 'manual'
+        else:
+            new[key + '.method'] = 'auto' if key == 'ipv4' or method == 'auto' else 'dhcp'
+        new[key + '.addresses'] = cfg.get('address', '')
+        new[key + '.gateway'] = cfg.get('gateway', '')
+        new[key + '.dns'] = ','.join(cfg.get('dns', []))
+    return uuid, old, new
+
+
+def nm_apply(uuid, values):
+    args = [v for pair in values.items() for v in pair]
+    run('nmcli', 'connection', 'modify', 'uuid', uuid, *args)
+    run('nmcli', '--wait', '20', 'connection', 'up', 'uuid', uuid, 'ifname', nic)
+
+
+def main():
+    global nic
+    links = json.loads(run('ip', '-j', 'link', 'show'))
+    nics = [x['ifname'] for x in links if x.get('address', '').lower() == request['mac'].lower()]
+    require(len(nics) == 1, 'Unable to identify guest NIC by MAC')
+    nic = nics[0]
+    require(re.fullmatch(r'[A-Za-z0-9_.-]+', nic) and not nic.startswith('-'), 'Unsupported guest NIC name')
+    if not changes:
+        print(json.dumps({'addresses': addresses()})); return
+    if list(Path('/etc/netplan').glob('*.yaml')) and shutil.which('netplan'):
+        backend = 'netplan'; plan = netplan_plan()
+    elif shutil.which('nmcli') and subprocess.run(['systemctl', 'is-active', '--quiet', 'NetworkManager']).returncode == 0:
+        backend = 'NetworkManager'; plan = nm_plan()
+    elif shutil.which('ifquery') and Path('/etc/network/interfaces.d/50-cloud-init').is_file():
+        backend = 'ifupdown'; plan = ifupdown_plan()
+    else:
+        raise RuntimeError('Unsupported guest network configuration; use --config-only')
+    if not request['apply']:
+        print(json.dumps({'backend': backend, 'addresses': addresses()})); return
+    obj, old, new = plan
+    saved = None
+    try:
+        if backend == 'NetworkManager':
+            saved = str(backup_directory() / 'nm-profile.json')
+            Path(saved).write_text(json.dumps({'uuid': obj, 'properties': old}, indent=2))
+            nm_apply(obj, new)
+        else:
+            saved = backup_file(obj)
+            if backend == 'ifupdown':
+                run('ifdown', nic)
+            write(obj, new)
+            if backend == 'netplan':
+                run('netplan', 'generate'); run('netplan', 'apply')
+            else:
+                run('ifup', nic)
+        actual = verify()
+    except Exception as exc:
+        try:
+            if backend == 'NetworkManager':
+                nm_apply(obj, old)
+            elif saved:
+                if backend == 'ifupdown':
+                    subprocess.run(['ifdown', nic], timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                write(obj, old)
+                if backend == 'netplan':
+                    run('netplan', 'generate'); run('netplan', 'apply')
+                else:
+                    run('ifup', nic)
+        except Exception as rollback:
+            raise RuntimeError('Guest update failed; rollback failed: %s; backup: %s' % (rollback, saved)) from exc
+        raise RuntimeError('Guest update failed; rollback attempted: %s; backup: %s' % (exc, saved)) from exc
+    print(json.dumps({'backend': backend, 'addresses': actual, 'backup': saved}))
+
+try:
+    main()
+except Exception as exc:
+    sys.exit(str(exc))
+'''
+
+if __name__ == '__main__':
+    sys.exit(main())

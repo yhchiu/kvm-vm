@@ -32,6 +32,11 @@ NAT_IP_DEST="${NAT_IP_DEST:-$PREFIX/sbin/kvm-vm-nat-ip}"
 if [ -f "$NAT_IP_SRC" ]; then
   install -Dm0755 "$NAT_IP_SRC" "$NAT_IP_DEST"
 fi
+IP_SRC="$SOURCE_DIR/tools/kvm-vm-ip"
+IP_DEST="${IP_DEST:-$PREFIX/sbin/kvm-vm-ip}"
+if [ -f "$IP_SRC" ]; then
+  install -Dm0755 "$IP_SRC" "$IP_DEST"
+fi
 # Reject untrusted template directories (including existing ancestors) before
 # creating or updating vendor files. These paths are used later by a root CLI.
 check_template_directory() {
@@ -133,4 +138,9 @@ if [ -f "$FORWARD_SRC" ]; then
 fi
 if [ -f "$NAT_IP_SRC" ]; then
   echo "Run: kvm-vm-nat-ip --help"
+fi
+
+if [ -f "$IP_SRC" ]; then
+  echo "Installed: $IP_DEST"
+  echo "Run: kvm-vm-ip --help"
 fi
