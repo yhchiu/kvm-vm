@@ -945,7 +945,7 @@ def read_domain_config(name: str, *, inactive: bool = True) -> ET.Element:
         raise KVMError("Invalid domain name")
     try:
         root = ET.fromstring(output(["virsh", "-c", LIBVIRT_URI, "dumpxml", name] + (["--inactive"] if inactive else [])))
-        identity = str(uuid.UUID(root.findtext("uuid", "")))
+        uuid.UUID(root.findtext("uuid", ""))
     except (ET.ParseError, ValueError) as exc:
         raise KVMError(f"Invalid domain XML or UUID for {name}") from exc
     if root.tag != "domain" or root.findtext("name") != name:
@@ -2516,6 +2516,277 @@ def lifecycle_exclusive(command):
             except OSError as exc:
                 log.error(f"Lifecycle lock remains at {lock}; inspect before manual removal: {exc}")
     return invoke
+
+
+def validate_native_state(name: str, state: Dict[str, Any]) -> Dict[str, Any]:
+    """Version 2 state contains only ownership, identity and provenance."""
+    fields = {"version", "managed_by", "name", "uuid", "created_at", "definition_source",
+              "disk", "cloud_dir", "seed", "instance_id", "source", "primary_nic"}
+    if (not NAME_RE.fullmatch(name) or not isinstance(state, dict) or set(state) - fields
+            or type(state.get("version")) is not int or state["version"] != 2
+            or state.get("managed_by") != "kvm-vm" or state.get("name") != name):
+        raise KVMError(f"Invalid native state for {name}")
+    try:
+        identity = str(uuid.UUID(state["uuid"]))
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise KVMError(f"Invalid native UUID for {name}") from exc
+    for key in ("disk", "cloud_dir", "seed"):
+        value = state.get(key)
+        if not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts:
+            raise KVMError(f"Invalid native state path: {key}")
+    if Path(state["seed"]) != Path(state["cloud_dir"]) / "seed.img":
+        raise KVMError("Seed path does not belong to cloud directory")
+    if not isinstance(state.get("instance_id"), str) or not state["instance_id"]:
+        raise KVMError("Invalid native instance ID")
+    nic = state.get("primary_nic")
+    if not isinstance(nic, dict) or set(nic) - {"alias", "mac_at_binding"} or not MAC_RE.fullmatch(str(nic.get("mac_at_binding", ""))):
+        raise KVMError("Invalid native primary NIC binding")
+    if "alias" in nic and (not isinstance(nic["alias"], str) or not nic["alias"]):
+        raise KVMError("Invalid native NIC alias")
+    if not isinstance(state.get("source"), dict):
+        raise KVMError("Invalid native resource provenance")
+    return {**copy.deepcopy(state), "uuid": identity}
+
+
+def native_primary_nic(root: ET.Element, binding: Dict[str, Any]) -> ET.Element:
+    """Resolve the identity binding. Never choose the first NIC implicitly."""
+    matches = []
+    for nic in root.findall("./devices/interface"):
+        mac = nic.find("mac")
+        alias = nic.find("alias")
+        if binding.get("alias"):
+            match = alias is not None and alias.get("name") == binding["alias"]
+        else:
+            match = mac is not None and mac.get("address", "").lower() == binding["mac_at_binding"].lower()
+        if match:
+            matches.append(nic)
+    if len(matches) != 1:
+        raise KVMError("Cannot uniquely identify the managed primary NIC")
+    return matches[0]
+
+
+def verify_native_resources(name: str, state: Dict[str, Any], root: ET.Element) -> None:
+    """Conservative identity/ownership preflight; no mutation or guest commands."""
+    if root.findtext("name") != name or root.findtext("uuid") != state["uuid"]:
+        raise KVMError(f"Domain UUID/name mismatch for {name}")
+    for key, device in (("disk", "disk"), ("seed", "cdrom")):
+        path = Path(state[key])
+        if path.resolve() != path or not path.is_file():
+            raise KVMError(f"Missing or noncanonical owned {key} for {name}")
+        matches = [item for item in root.findall(f"./devices/disk[@device='{device}']")
+                   if item.get("type") == "file" and item.find("source") is not None
+                   and item.find("source").get("file") == str(path)]
+        if len(matches) != 1:
+            raise KVMError(f"Cannot uniquely verify owned {key} for {name}; resolve storage topology first")
+        if key == "disk" and (matches[0].find("readonly") is not None or matches[0].find("shareable") is not None
+                              or matches[0].find("./backingStore/source") is not None or matches[0].find("mirror") is not None):
+            raise KVMError(f"Unsafe system disk topology for {name}")
+    nic = native_primary_nic(root, state["primary_nic"])
+    mac = nic.find("mac")
+    if mac is None or not MAC_RE.fullmatch(mac.get("address", "")):
+        raise KVMError(f"Invalid primary NIC MAC for {name}")
+    if nic.get("type") not in {"bridge", "direct", "network"}:
+        raise KVMError(f"Unsupported primary NIC type for {name}")
+
+
+def read_provisioning(name: str) -> Dict[str, Any]:
+    """Read a future active policy without consulting a template or State."""
+    if not NAME_RE.fullmatch(name):
+        raise KVMError("Invalid domain name")
+    path = PROVISIONING_DIR / f"{name}.yaml"
+    if not trusted_template_path(path, directory=False):
+        raise KVMError(f"Missing provisioning configuration: {path}")
+    return validate_provisioning(yaml_load(path))
+
+
+def native_system_capacity(name: str, state: Dict[str, Any], root: ET.Element, *, shared: bool) -> int:
+    """Return exact virtual bytes, not rounded GiB or host file allocation."""
+    state = validate_native_state(name, state)
+    verify_native_resources(name, state, root)
+    info = qemu_img_info(Path(state["disk"]), shared=shared)
+    size = info.get("virtual-size")
+    if type(size) is not int or size <= 0:
+        raise KVMError(f"Invalid virtual capacity for {name}")
+    return size
+
+
+def project_native_state(name: str, legacy: Dict[str, Any], cfg: Dict[str, Any], root: ET.Element) -> Dict[str, Any]:
+    if (not isinstance(legacy, dict) or type(legacy.get("version")) is not int or legacy["version"] != 1
+            or legacy.get("managed_by") != "kvm-vm" or legacy.get("name") != name
+            or dig(cfg, "vm", "name") != name or legacy.get("definition") != str(DEF_DIR / f"{name}.yaml")):
+        raise KVMError(f"Invalid legacy managed identity for {name}")
+    mac = dig(cfg, "network", "mac")
+    if not isinstance(mac, str) or not MAC_RE.fullmatch(mac):
+        raise KVMError(f"Invalid legacy MAC for {name}")
+    binding = {"mac_at_binding": mac.lower()}
+    nic = native_primary_nic(root, binding)
+    # Only user-defined aliases are durable identifiers; generated aliases
+    # such as net0 may be reassigned after a device is removed.
+    alias = nic.find("alias")
+    if alias is not None and alias.get("name", "").startswith("ua-"):
+        binding["alias"] = alias.get("name")
+    allowed = ("managed_by", "name", "created_at", "definition_source", "disk", "cloud_dir", "seed", "instance_id", "source")
+    result = {k: copy.deepcopy(legacy[k]) for k in allowed if k in legacy}
+    result.update(version=2, uuid=root.findtext("uuid"), primary_nic=binding)
+    result = validate_native_state(name, result)
+    if Path(result["cloud_dir"]) != CLOUD_DIR / name:
+        raise KVMError(f"Noncanonical managed cloud directory for {name}")
+    if Path(result["disk"]) != VM_DIR / f"{name}.qcow2":
+        raise KVMError(f"Noncanonical managed system disk for {name}")
+    verify_native_resources(name, result, root)
+    return result
+
+
+def migration_sources(name: str):
+    if not NAME_RE.fullmatch(name):
+        raise KVMError("Invalid domain name")
+    paths = (STATE_DIR / f"{name}.json", DEF_DIR / f"{name}.yaml")
+    for path in paths:
+        if not trusted_template_path(path, directory=False):
+            raise KVMError(f"Missing legacy record: {path}")
+    try:
+        state_bytes, definition_bytes = (path.read_bytes() for path in paths)
+        legacy = json.loads(state_bytes)
+        cfg = yaml.safe_load(definition_bytes)
+    except (ValueError, OSError, yaml.YAMLError) as exc:
+        raise KVMError(f"Cannot read legacy records for {name}") from exc
+    if not isinstance(legacy, dict) or not isinstance(cfg, dict):
+        raise KVMError(f"Invalid legacy records for {name}")
+    return legacy, cfg, state_bytes, definition_bytes
+
+
+def prepare_native_migration(name: str) -> Dict[str, bytes]:
+    """Prepare candidate files only. Legacy records remain authoritative."""
+    legacy, cfg, state_bytes, definition_bytes = migration_sources(name)
+    if snapshot_dir(name).exists() or snapshot_dir(name).is_symlink():
+        raise KVMError(f"Resolve existing kvm-vm Snapshot before staging {name}")
+    root = read_domain_config(name)
+    native = project_native_state(name, legacy, cfg, root)
+    live = read_domain_config(name, inactive=False)
+    verify_native_resources(name, native, live)
+    source_dir = DEF_DIR
+    if isinstance(legacy.get("definition_source"), str):
+        candidate = Path(legacy["definition_source"]).parent
+        if candidate.is_dir():
+            source_dir = candidate
+    policy = project_provisioning(cfg, source_dir)
+    meta_path = Path(native["cloud_dir"]) / "meta-data"
+    if meta_path.is_symlink() or not meta_path.is_file() or yaml_load(meta_path).get("instance-id") != native["instance_id"]:
+        raise KVMError(f"Cloud-init instance identity mismatch for {name}")
+    # Never adopt runtime IP. Existing static policy is retained verbatim.
+    files = {"legacy-state.json": state_bytes, "legacy-definition.yaml": definition_bytes,
+             "state.json": (json.dumps(native, indent=2, sort_keys=True) + "\n").encode(),
+             "provisioning.yaml": yaml.safe_dump(policy, sort_keys=False, allow_unicode=True).encode(),
+             "domain.xml": ET.tostring(root, encoding="utf-8")}
+    manifest = {"version": 1, "status": "staged", "name": name, "uuid": native["uuid"],
+                "sha256": {key: hashlib.sha256(value).hexdigest() for key, value in files.items()}}
+    files["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    return files
+
+
+def migration_stage_path(name: str) -> Path:
+    if not NAME_RE.fullmatch(name):
+        raise KVMError("Invalid domain name")
+    return STATE_DIR / "migrations" / name
+
+
+def compare_migration_stage(path: Path, files: Dict[str, bytes]) -> bool:
+    if not trusted_template_path(path, directory=True):
+        return False
+    return (stat.S_IMODE(path.stat().st_mode) == 0o700 and
+            set(p.name for p in path.iterdir()) == set(files) and all(
+        trusted_template_path(path / key, directory=False)
+        and stat.S_IMODE((path / key).stat().st_mode) == 0o600
+        and (path / key).read_bytes() == value
+        for key, value in files.items()))
+
+
+def stage_native_migration(name: str, files: Dict[str, bytes]) -> None:
+    path = migration_stage_path(name)
+    if path.exists() or path.is_symlink():
+        if compare_migration_stage(path, files):
+            return
+        raise KVMError(f"Stale or conflicting migration candidate at {path}; archive it before restaging")
+    parent = path.parent
+    if not trusted_template_path(parent, directory=True):
+        parent.mkdir(mode=0o700)
+        parent.chmod(0o700)
+    trusted_template_path(parent, directory=True)
+    if stat.S_IMODE(parent.stat().st_mode) & 0o077:
+        raise KVMError(f"Migration directory must be private: {parent}")
+    temp = Path(tempfile.mkdtemp(prefix=f".{name}.", dir=parent))
+    try:
+        temp.chmod(0o700)
+        for key, value in files.items():
+            fd = os.open(temp / key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(value)
+                stream.flush()
+                os.fsync(stream.fileno())
+        fd = os.open(temp, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(temp, path)
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if temp.exists():
+            shutil.rmtree(temp)
+
+
+def migration_names(args: argparse.Namespace) -> List[str]:
+    if args.all:
+        return sorted(p.stem for p in STATE_DIR.glob("*.json"))
+    if not args.name:
+        raise KVMError("Specify a VM name or --all")
+    return [args.name]
+
+
+def migration_report(args: argparse.Namespace, *, stage: bool) -> int:
+    require_commands(["virsh"])
+    names = migration_names(args)
+    failed = False
+    for name in names:
+        try:
+            files = prepare_native_migration(name)
+            path = migration_stage_path(name)
+            if path.exists() or path.is_symlink():
+                if not compare_migration_stage(path, files):
+                    raise KVMError("Stale/conflicting candidate; archive before restaging")
+                print(f"{name}: STAGED (not active)")
+            elif stage:
+                stage_native_migration(name, files)
+                print(f"{name}: STAGED (not active): {path}")
+            else:
+                print(f"{name}: READY (legacy configuration remains active)")
+        except (KVMError, OSError, subprocess.CalledProcessError) as exc:
+            eprint(f"{name}: BLOCKED: {exc}")
+            failed = True
+    if not names:
+        print("No managed VM state records found.")
+    return int(failed)
+
+
+@lifecycle_exclusive
+def migrate_stage_locked(args: argparse.Namespace) -> int:
+    return migration_report(args, stage=True)
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    if args.migration_command == "status" or args.dry_run:
+        return migration_report(args, stage=False)
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise KVMError("Staging requires --yes in non-interactive mode")
+        if input("Prepare inactive migration candidates? [y/N] ").strip().lower() not in {"y", "yes"}:
+            raise KVMError("Migration staging cancelled")
+    return migrate_stage_locked(args)
 
 
 def confirm_create(cfg: Dict[str, Any], *, yes: bool) -> None:
@@ -5266,6 +5537,17 @@ def build_parser() -> argparse.ArgumentParser:
     add_definition_arguments(q)
     q.add_argument("--clone", action="store_true", help="Validate as a clone target (image source optional)")
     q.set_defaults(func=cmd_validate)
+
+    q = sp.add_parser("migrate", help="Prepare v3 migration candidates (does not activate them)")
+    msp = q.add_subparsers(dest="migration_command", required=True)
+    for action in ("status", "prepare"):
+        m = msp.add_parser(action)
+        group = m.add_mutually_exclusive_group(required=True)
+        group.add_argument("name", nargs="?")
+        group.add_argument("--all", action="store_true")
+        m.add_argument("--dry-run", action="store_true")
+        m.add_argument("--yes", action="store_true")
+        m.set_defaults(func=cmd_migrate)
 
     q = sp.add_parser("template", help="Inspect installed VM definition templates")
     tsp = q.add_subparsers(dest="template_command", required=True)
