@@ -4,7 +4,7 @@ English | [繁體中文](kvm-vm-check.zh-TW.md)
 
 A standalone Python 3 tool for auditing local Linux QEMU/KVM hosts managed by libvirt and diagnosing whether guest discard (TRIM/UNMAP) is observed at the host storage and SSD layers. It distinguishes configuration capability from runtime evidence, rather than treating a successful guest `fstrim` as proof of SSD discard.
 
-**Version:** 1.0.0. The default audit does not initiate TRIM or change VM/storage configuration. QMP queries are enabled by default for active domains; use `--no-qmp` for a conservative static-only audit (see Safety).
+**Version:** 1.1.0. The default audit does not initiate TRIM or change VM/storage configuration. QMP queries are enabled by default for active domains; use `--no-qmp` for a conservative static-only audit (see Safety).
 
 ## Features
 
@@ -18,17 +18,18 @@ A standalone Python 3 tool for auditing local Linux QEMU/KVM hosts managed by li
 
 ## Requirements and installation
 
-Run on the Linux **host**, not inside a guest. Intended for local libvirt QEMU/KVM environments, such as Debian/Ubuntu or AlmaLinux/Rocky Linux. No third-party Python modules or pip installation are needed. Python 3.8+ is a practical baseline; the offline tests do not establish compatibility with every distribution or Python version.
+Run on the Linux **host**, not inside a guest. Intended for local libvirt QEMU/KVM environments, such as Debian/Ubuntu or AlmaLinux/Rocky Linux. The original host/TRIM modes need no third-party Python modules. Drift mode uses PyYAML, already required by kvm-vm; no new suite dependency or pip installation is needed. Python 3.8+ is a practical baseline; the offline tests do not establish compatibility with every distribution or Python version.
 
 | Component | Requirement |
 | --- | --- |
 | Python 3 | Required |
 | `virsh` (libvirt client) | Required; access to the local QEMU connection |
-| `findmnt` (util-linux) | Required |
+| `findmnt` (util-linux) | Required for host/TRIM modes |
 | `fstrim` (util-linux) | Required only for `--host-trim` |
 | `lvs` (lvm2) | Optional; recommended for LVM hosts |
 | `systemctl` | Optional; timer/service inspection on systemd hosts |
-| QEMU Guest Agent | Guest-side requirement only for `--guest-trim` |
+| PyYAML (`python3-yaml`) | Required only for `--drift` |
+| QEMU Guest Agent | Required for `--guest-trim`; optional for Guest IP observations in `--drift` |
 
 Debian / Ubuntu:
 
@@ -126,12 +127,67 @@ sudo kvm-vm-check --no-qmp --min-host-memory-gib 6
 
 JSON output uses `schema_version: 1`; progress is sent to stderr. Inspect `summary`, `exit_code`, `vms`, `host`, and `phases`. JSON includes domain names, disk paths, host details and storage topology; treat reports as potentially sensitive. A CLI/dependency error or interrupted execution may not produce a JSON report.
 
+## Configuration drift (`--drift`)
+
+Use the separate, read-only mode for routine maintenance after `virsh`, guest tools, or `kvm-vm-ip` changes. The normal host/TRIM audit and its output/exit semantics are unchanged.
+
+```sh
+sudo kvm-vm-check --drift                       # all domains and registered VM records
+sudo kvm-vm-check --drift web01 db01            # selected names or UUIDs
+sudo kvm-vm-check --drift web01 --json --strict # automation
+sudo kvm-vm-check --drift web01 --no-guest      # no Guest Agent queries
+```
+
+Example (abbreviated):
+
+```text
+=== web01 (running) ===
+  MATCH    persistent    vm.vcpus: 2 -> 2
+  MISMATCH live          vm.vcpus: 2 -> 4
+  MATCH    persistent    vm.memory_mib: 4096 MiB -> 4096 MiB
+  MISMATCH live          storage.disk_capacity_bytes: 40 GiB (42949672960 B) -> 80 GiB (85899345920 B)
+  MATCH    persistent    network.bridge: "br0" -> "br0"
+  MISMATCH guest-runtime network.ipv4: "192.0.2.10/24" -> ["192.0.2.20/24"]
+  DHCP     guest-runtime network.ipv6: "dhcp" -> ["2001:db8::10/64"]
+```
+
+The audit compares the **saved effective YAML** referenced by the `kvm-vm` ownership record (`/var/lib/kvm-vm/state/<name>.json`, or `KVM_VM_STATE_DIR` / `--state-dir`). It does not read templates, apply provisioning environment overrides, print cloud-init credentials, or import the main program. Domains without ownership records are skipped, and registered records without domains are reported as drift. Legacy ownership records identify VMs by name, not immutable domain UUID; use the state directory belonging to the selected libvirt connection. For `qemu:///session`, explicitly select that session's separate state directory. The audit cannot certify ownership after an out-of-band same-name replacement.
+
+| Area | Compared values / evidence |
+| --- | --- |
+| CPU | Current and maximum vCPUs, simple host CPU modes (custom CPU definitions and live host-model expansion skipped) |
+| Memory | XML memory allocation and persistent currentMemory; not guest usage or live balloon target |
+| Machine | QEMU machine type, with `q35`/`pc` aliases recognized; version-pinned types compared exactly |
+| Storage | Disk count, managed system disk source/backing chain, bus/cache/discard, virtual byte capacity via `domblkinfo`; never file allocation or guest filesystem size |
+| Network hardware | NIC count, mode, bridge/parent/libvirt network, direct attachment mode, MAC, NIC model |
+| IPv4/IPv6 | Static address **and CIDR prefix** on the configured MAC, via QGA `guest-network-get-interfaces`; additional addresses do not cause drift |
+| Autostart | Persistent libvirt autostart flag |
+
+Persistent XML is checked even for stopped VMs; live XML is checked separately for active VMs. Disk capacity is queried for the identifiable managed disk only, using the active disk when running (including a visible snapshot backing chain). Missing chain evidence is `UNKNOWN`, not evidence of a disk replacement. Clones with no declared disk size skip the capacity comparison. The original tool's single-disk/NIC provisioning model is the baseline; extra devices are reported, never removed.
+
+Guest IP observations are not a configuration manager: DHCP addresses are not compared to static addresses; disabled families are not asserted to have no addresses; IPv6 link-local addresses are excluded. A matching static IP does not prove Guest persistence, Gateway/DNS, DHCP method, RA/SLAAC, reachability or seed contents. Guest Agent failure, a non-running VM, a MAC mismatch or `--no-guest` makes a static IP `UNKNOWN`. NAT reservations and port forwarding are not checked here (use `kvm-vm-nat-ip` and `kvm-vm-forward`). Seed contents, guest network files, package configuration and backup metadata are out of scope.
+
+| Status | Meaning |
+| --- | --- |
+| `MATCH` | The inspected field agrees with the saved definition |
+| `MISMATCH` | A known difference (including intentional external changes) |
+| `UNKNOWN` | Insufficient evidence to compare the field |
+| `SKIPPED` | No applicable supported comparison |
+| `DHCP` | Dynamic IP configured; observed address is informational only |
+
+Drift JSON has `mode: "drift"`, `vms[].drift[]` (`field`, `scope`, `configured`, `observed`, `status`, optional `note`), `errors`, `summary`, and `exit_code`. Exit codes: **0** no proven mismatch or execution error; **1** mismatch; **2** CLI/dependency/inspection error (takes precedence); **3** strict mode with unknown fields or no managed VMs, without mismatch/error; **130** interrupted. Exit 0 is not certification of all configuration. Reports contain names, IPs and paths; handle accordingly.
+
+No write, FITRIM, QMP, guest-exec, automatic reconciliation, lock acquisition or additional service is performed in drift mode. The result is a best-effort, point-in-time inspection, not an atomic snapshot: avoid running during create/reinstall/restore or external modifications; rerun after they finish. Use `virsh`, guest tools or `kvm-vm-ip` to make intentional changes, then reconcile the saved definition explicitly. Do not blindly overwrite it based on runtime observations.
+
 ## Command-line reference
 
 | Argument | Description |
 | --- | --- |
 | `[VM ...]` | Domain names/UUIDs; omit to audit all defined domains |
 | `--uri URI` | `qemu:///system` (default) or `qemu:///session`; local connections only |
+| `--drift` | Separate read-only configuration drift report |
+| `--state-dir PATH` | State directory for drift mode; defaults to `KVM_VM_STATE_DIR` or `/var/lib/kvm-vm/state` |
+| `--no-guest` | Skip read-only Guest Agent IP query in drift mode |
 | `--disk TARGET` | Filter one disk target, e.g. `vda`; exactly one explicit VM required |
 | `--watch SECONDS` | Positive observation duration; one running VM required |
 | `--guest-trim` | Request guest FITRIM via QEMU Guest Agent; one running VM required |
@@ -141,7 +197,7 @@ JSON output uses `schema_version: 1`; progress is sent to stderr. Inspect `summa
 | `--timeout SECONDS` | Timeout for each trim command (default: 300; positive) |
 | `--no-qmp` | Skip QMP/QOM in static audit; incompatible with runtime observation |
 | `--json` | Emit a structured JSON report |
-| `--strict` | Return 3 for WARN/UNKNOWN unless FAIL or execution error takes precedence |
+| `--strict` | Return 3 for WARN/UNKNOWN in host audit; drift mode semantics above |
 | `--min-host-memory-gib N` | Optional nonnegative nominal memory headroom policy; no default threshold |
 | `--version`, `--help` | Print version or help |
 
@@ -216,10 +272,11 @@ For example, QEMU unmap and file reclamation without immediate SSD discard, foll
 ```sh
 python3 -m py_compile tools/kvm-vm-check tests/test_kvm_vm_check.py
 python3 tests/test_kvm_vm_check.py
+python3 tests/test_configuration_drift.py
 # Or: python3 -m pytest tests/test_kvm_vm_check.py -q
 ```
 
-The 14 offline unit tests use fixtures/mocks; they do not issue real VM, QMP or FITRIM commands. Validate on a noncritical KVM host before relying on runtime diagnostics in production.
+The original 14 offline unit tests and 18 configuration drift tests use fixtures/mocks; they do not issue real VM, QMP or FITRIM commands. Validate on a noncritical KVM host before relying on runtime diagnostics in production.
 
 ```text
 tools/kvm-vm-check

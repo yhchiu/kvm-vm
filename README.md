@@ -175,7 +175,7 @@ For running managed VMs, use `sudo kvm-vm maintenance apply web01 --profile bala
 | Forward host ports to a NAT VM via libvirt hooks | [NAT VM port forwarding (kvm-vm-forward)](docs/forward-nat.md) |
 | Switch a NAT VM between dynamic DHCP and a fixed IP | [NAT VM dynamic / fixed IP switching (kvm-vm-nat-ip)](docs/nat-ip.md) |
 | Change Bridge/Macvtap guest IPv4/IPv6 and saved configuration | [Guest IP maintenance (kvm-vm-ip)](docs/guest-ip.md) |
-| Audit the host and diagnose VM-to-SSD TRIM | [Host audit and TRIM diagnostics (kvm-vm-check)](docs/kvm-vm-check.md) |
+| Audit the host, detect configuration drift and diagnose VM-to-SSD TRIM | [Host audit, drift and TRIM diagnostics (kvm-vm-check)](docs/kvm-vm-check.md) |
 | Look up what a command does | [Command reference](docs/commands.md) |
 | Configure Prometheus metrics | [Prometheus exporter](docs/prometheus.md) |
 | Log in on the console, or regain access | [Access and security](docs/access.md) |

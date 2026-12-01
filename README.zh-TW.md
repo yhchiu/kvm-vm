@@ -152,7 +152,7 @@ Prometheus metrics endpoint、systemd、PromQL 與安全設定請見 [Prometheus
 | 讓 NAT VM 的連接埠透過 libvirt hook 對外轉送 | [NAT VM 連接埠轉送（kvm-vm-forward）](docs/forward-nat.zh-TW.md) |
 | 在動態 DHCP 與固定 IP 之間切換 NAT VM | [NAT VM 動態／固定 IP 切換（kvm-vm-nat-ip）](docs/nat-ip.zh-TW.md) |
 | 修改 Bridge／Macvtap VM IPv4／IPv6 與宣告設定 | [Guest IP 維護（kvm-vm-ip）](docs/guest-ip.zh-TW.md) |
-| 巡檢宿主機並診斷 VM 至 SSD 的 TRIM 傳遞 | [宿主機巡檢與 TRIM 診斷（kvm-vm-check）](docs/kvm-vm-check.zh-TW.md) |
+| 巡檢宿主機、檢查設定漂移並診斷 VM 至 SSD 的 TRIM 傳遞 | [宿主機巡檢、設定漂移與 TRIM 診斷（kvm-vm-check）](docs/kvm-vm-check.zh-TW.md) |
 | 查詢指令的作用 | [指令參考](docs/commands.zh-TW.md) |
 | 整合 Prometheus 監控 | [Prometheus 指標輸出](docs/prometheus.zh-TW.md) |
 | 從主控台登入，或重新取得存取權 | [存取與安全](docs/access.zh-TW.md) |
