@@ -260,5 +260,7 @@ GPL-3.0. See [LICENSE](LICENSE).
 The `feat/libvirt-native-management` development branch includes **inactive**
 migration candidate preparation and a gated native lifecycle implementation.
 Existing VM management still uses v2 records. Do not activate or install staged
-candidates as live records. See the Phase 5–6 handoff, Phase 3–4 handoff,
+candidates as live records. Phase 7–8 adds gated native publication, snapshot
+management and backup metadata adapters; cross-host native restore and the
+production activation gate remain incomplete. See the Phase 7–8 handoff, Phase 5–6 handoff, Phase 3–4 handoff,
 Phase 0–2 handoff and [ADR 0008](docs/adr/0008-libvirt-native-management.md).

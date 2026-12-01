@@ -11,8 +11,14 @@ firmware modes or host combinations.
 
 A Snapshot is a short-lived local rollback point. A Backup recovery set must
 survive loss of the original host and storage. This procedure uses
-`virtnbdbackup` and `virtnbdrestore` directly; kvm-vm adds no backup engine or
-wrapper command.
+`virtnbdbackup` and `virtnbdrestore` directly; kvm-vm adds no backup engine.
+
+> v3 development preview: this guide is still the supported **legacy** recovery
+> format. Native management bundle capture and mapping are gated/offline
+> development work. `kvm-vm backup check-management NAME DIRECTORY` verifies
+> a sealed native metadata bundle only; it does not restore or verify the disk
+> backup. Do not use the legacy restore harness on a native bundle. See the
+> Phase 7–8 handoff.
 
 ## Initial validation profile
 
