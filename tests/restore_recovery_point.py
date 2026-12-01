@@ -230,6 +230,13 @@ def main():
         until = ["--until", "virtnbdbackup.%d" % args.point]
         config = json.loads((point_dir / "config.json").read_text())
     backup = recovery / "backup"
+    # The development preview can validate native management bundles, but the
+    # cross-host restore writer is still the legacy adapter. Never create a
+    # v1 state from a native bundle or partially restore its disk first.
+    native_artifacts = (management / "management.json", management / "provisioning.yaml")
+    if any(path.exists() or path.is_symlink() for path in native_artifacts):
+        raise RuntimeError("Native management restore is not enabled in this development preview; "
+                           "use backup check-management for read-only validation")
     if virsh("domstate", name, check=False).strip() or Path("/var/lib/kvm-vm/state/%s.json" % name).exists():
         raise RuntimeError("Name conflict on destination: " + name)
     disk_dir, cloud_dir = Path("/var/lib/libvirt/images/vm"), Path("/var/lib/libvirt/images/cloud-init") / name

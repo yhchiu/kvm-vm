@@ -4,6 +4,7 @@ set -eu
 PREFIX="${PREFIX:-/usr/local}"
 DEST="${DEST:-$PREFIX/sbin/kvm-vm}"
 DEF_DIR="${KVM_VM_DEF_DIR:-/etc/kvm-vm/definitions}"
+PROVISIONING_DIR="${KVM_VM_PROVISIONING_DIR:-/etc/kvm-vm/provisioning}"
 FORWARD_DIR="${KVM_VM_FORWARD_DIR:-/etc/kvm-vm/forwards}"
 TEMPLATE_DIR="${KVM_VM_TEMPLATE_DIR:-/etc/kvm-vm/templates}"
 BUILTIN_TEMPLATE_DIR="${KVM_VM_BUILTIN_TEMPLATE_DIR:-$PREFIX/share/kvm-vm/templates}"
@@ -74,11 +75,16 @@ check_template_directory() {
 }
 check_template_directory "$TEMPLATE_DIR"
 check_template_directory "$BUILTIN_TEMPLATE_DIR"
-if [ "$TEMPLATE_DIR" = "$BUILTIN_TEMPLATE_DIR" ] || [ "$DEF_DIR" = "$BUILTIN_TEMPLATE_DIR" ] || [ "$DEF_DIR" = "$TEMPLATE_DIR" ]; then
-  echo "ERROR: template and definition directories must be distinct" >&2
+check_template_directory "$PROVISIONING_DIR"
+check_template_directory "$DEF_DIR"
+if [ "$TEMPLATE_DIR" = "$BUILTIN_TEMPLATE_DIR" ] || [ "$DEF_DIR" = "$BUILTIN_TEMPLATE_DIR" ] || [ "$DEF_DIR" = "$TEMPLATE_DIR" ] || [ "$PROVISIONING_DIR" = "$DEF_DIR" ] || [ "$PROVISIONING_DIR" = "$TEMPLATE_DIR" ] || [ "$PROVISIONING_DIR" = "$BUILTIN_TEMPLATE_DIR" ]; then
+  echo "ERROR: template, definition and provisioning directories must be distinct" >&2
   exit 1
 fi
 install -d -m0755 "$DEF_DIR"
+if [ ! -d "$PROVISIONING_DIR" ]; then
+  install -d -m0700 "$PROVISIONING_DIR"
+fi
 install -d -m0755 "$FORWARD_DIR"
 # Preserve existing local directory metadata and all administrator templates.
 if [ ! -d "$TEMPLATE_DIR" ]; then
@@ -89,8 +95,9 @@ install -d -m0755 "$BUILTIN_TEMPLATE_DIR"
 local_path=$(cd "$TEMPLATE_DIR" && pwd -P)
 builtin_path=$(cd "$BUILTIN_TEMPLATE_DIR" && pwd -P)
 definition_path=$(cd "$DEF_DIR" && pwd -P)
-if [ "$local_path" = "$builtin_path" ] || [ "$definition_path" = "$builtin_path" ] || [ "$definition_path" = "$local_path" ]; then
-  echo "ERROR: template and definition directories must be distinct" >&2
+provisioning_path=$(cd "$PROVISIONING_DIR" && pwd -P)
+if [ "$local_path" = "$builtin_path" ] || [ "$definition_path" = "$builtin_path" ] || [ "$definition_path" = "$local_path" ] || [ "$provisioning_path" = "$definition_path" ] || [ "$provisioning_path" = "$local_path" ] || [ "$provisioning_path" = "$builtin_path" ]; then
+  echo "ERROR: template, definition and provisioning directories must be distinct" >&2
   exit 1
 fi
 for template in "$SOURCE_DIR"/examples/*.yaml; do
@@ -119,6 +126,7 @@ echo "Installed: $DEST"
 echo "Installed: $CHECK_DEST"
 echo "Built-in templates: $BUILTIN_TEMPLATE_DIR"
 echo "Local templates: $TEMPLATE_DIR"
+echo "Provisioning directory: $PROVISIONING_DIR"
 if [ -f "$BRIDGE_SRC" ]; then
   echo "Installed: $BRIDGE_DEST"
 fi

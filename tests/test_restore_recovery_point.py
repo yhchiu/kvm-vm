@@ -112,3 +112,21 @@ def test_restore_destination_checks_uuid_mac_and_local_static_ip(tmp_path, monke
     allowed = restore.check_destination_conflicts("web01", mgmt, def_dir, allow_ip_conflict=True)
     assert len(allowed) == 1
 
+
+
+def test_legacy_restore_refuses_native_management_before_hypervisor(tmp_path, monkeypatch):
+    management = tmp_path / 'management'; management.mkdir()
+    (management / 'provisioning.yaml').write_text('version: 1\n')
+    monkeypatch.setattr(sys, 'argv', ['restore', '--set', str(tmp_path), '--key', str(tmp_path / 'key'),
+                                     '--name', 'web01', '--single'])
+    monkeypatch.setattr(restore.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(restore.os, 'umask', lambda mode: 0)
+    calls = []
+    def external(command, **kwargs):
+        calls.append(command)
+        assert command[0] == 'sha256sum'
+        return subprocess.CompletedProcess(command, 0, '', '')
+    monkeypatch.setattr(subprocess, 'run', external)
+    with pytest.raises(RuntimeError, match='Native management restore is not enabled'):
+        restore.main()
+    assert len(calls) == 1

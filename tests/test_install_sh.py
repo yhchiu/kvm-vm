@@ -69,10 +69,11 @@ def installer(tmp_path, request):
                'REAL_INSTALL': real_install, 'REAL_STAT': real_stat}
         for name in ('PREFIX', 'DEST', 'BRIDGE_DEST', 'CHECK_DEST', 'FORWARD_DEST', 'NAT_IP_DEST', 'IP_DEST',
                      'EUID', 'BASH_ENV', 'ENV',
-                     'KVM_VM_DEF_DIR', 'KVM_VM_FORWARD_DIR', 'KVM_VM_TEMPLATE_DIR',
+                     'KVM_VM_DEF_DIR', 'KVM_VM_PROVISIONING_DIR', 'KVM_VM_FORWARD_DIR', 'KVM_VM_TEMPLATE_DIR',
                      'KVM_VM_BUILTIN_TEMPLATE_DIR'):
             env.pop(name, None)
         env.update(KVM_VM_DEF_DIR=str(tmp_path / 'definitions'),
+                   KVM_VM_PROVISIONING_DIR=str(tmp_path / 'provisioning'),
                    KVM_VM_FORWARD_DIR=str(tmp_path / 'forwards'),
                    KVM_VM_TEMPLATE_DIR=str(tmp_path / 'local'),
                    KVM_VM_BUILTIN_TEMPLATE_DIR=str(tmp_path / 'builtin'))
@@ -96,7 +97,9 @@ def test_default_install(installer):
         'install', '-Dm0755', str(source / 'tools/kvm-vm-forward'), '/usr/local/sbin/kvm-vm-forward',
         'install', '-Dm0755', str(source / 'tools/kvm-vm-nat-ip'), '/usr/local/sbin/kvm-vm-nat-ip',
         'install', '-Dm0755', str(source / 'tools/kvm-vm-ip'), '/usr/local/sbin/kvm-vm-ip',
-        *[arg for directory in ('definitions', 'forwards', 'local', 'builtin')
+        'install', '-d', '-m0755', str(source.parent / 'definitions'),
+        'install', '-d', '-m0700', str(source.parent / 'provisioning'),
+        *[arg for directory in ('forwards', 'local', 'builtin')
           for arg in ('install', '-d', '-m0755', str(source.parent / directory))],
         *[arg for file in sorted((source / 'examples').glob('*.yaml'))
           for arg in ('install', '-T', '-m0644', str(file), str(source.parent / 'builtin' / file.name))],
@@ -232,3 +235,16 @@ def test_reject_vendor_symlink(installer):
     result, _ = run()
     assert result.returncode != 0
     assert target.read_text() == 'do not change'
+
+
+def test_provisioning_directory_is_distinct_and_preserved(installer):
+    run, source, _, _ = installer
+    result, _ = run(KVM_VM_PROVISIONING_DIR=str(source.parent / 'definitions'))
+    assert result.returncode != 0 and 'must be distinct' in result.stderr
+    directory = source.parent / 'provisioning'
+    directory.mkdir(mode=0o700)
+    policy = directory / 'web.yaml'; policy.write_text('custom policy\n')
+    result, _ = run()
+    assert result.returncode == 0, result.stderr
+    assert policy.read_text() == 'custom policy\n'
+    assert directory.stat().st_mode & 0o777 == 0o700

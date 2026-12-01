@@ -2259,10 +2259,45 @@ def define_vm(cfg: Dict[str, Any], disk: Path, seed: Path, *, no_start: bool = F
         run(["virsh", "-c", LIBVIRT_URI, "autostart", name])
 
 
+def validate_native_directories() -> None:
+    paths = [PROVISIONING_DIR, DEF_DIR, STATE_DIR, TEMPLATE_DIR, BUILTIN_TEMPLATE_DIR]
+    if len({path.resolve() for path in paths}) != len(paths):
+        raise KVMError("Native provisioning, definition, state and template directories must be distinct")
+    if not PROVISIONING_DIR.is_absolute():
+        raise KVMError("Provisioning directory must be absolute")
+    trusted_template_path(PROVISIONING_DIR, directory=True)
+
+
+def publish_native_record(path: Path, content: bytes) -> None:
+    """Publish a new private record without overwriting an existing entry."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not trusted_template_path(path.parent, directory=True):
+        raise KVMError(f"Missing record directory: {path.parent}")
+    fd, filename = tempfile.mkstemp(prefix=".native-publish-", dir=path.parent)
+    tmp = Path(filename)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(tmp, path)  # fail if target already exists, including symlinks
+        sync_native_path(path.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def native_policy_bytes(policy: Dict[str, Any]) -> bytes:
+    return yaml.safe_dump(validate_provisioning(policy), sort_keys=False, allow_unicode=True).encode()
+
+
+def native_state_bytes(state: Dict[str, Any]) -> bytes:
+    return (json.dumps(state, indent=2, sort_keys=True) + "\n").encode()
+
+
 def save_state(cfg: Dict[str, Any], disk: Path, source: Dict[str, Any], instance_id: str, original_def: Path) -> None:
     name = cfg["vm"]["name"]
     effective_def = DEF_DIR / f"{name}.yaml"
-    yaml_dump(effective_def, cfg)
     state = {
         "version": 1,
         "managed_by": "kvm-vm",
@@ -2276,6 +2311,20 @@ def save_state(cfg: Dict[str, Any], disk: Path, source: Dict[str, Any], instance
         "instance_id": instance_id,
         "source": source,
     }
+    if NATIVE_CUTOVER_ENABLED:
+        validate_native_directories()
+        policy = project_provisioning(cfg, original_def.parent)
+        root = read_domain_config(name)
+        native = project_native_state(name, state, cfg, root)
+        verify_native_resources(name, native, read_domain_config(name, inactive=False))
+        if yaml_load(Path(native["cloud_dir"]) / "meta-data").get("instance-id") != instance_id:
+            raise KVMError("New domain cloud-init identity mismatch")
+        # The state version is the publication point. A policy without state
+        # is an incomplete creation, not permission to adopt it automatically.
+        publish_native_record(PROVISIONING_DIR / f"{name}.yaml", native_policy_bytes(policy))
+        publish_native_record(STATE_DIR / f"{name}.json", native_state_bytes(native))
+        return
+    yaml_dump(effective_def, cfg)
     (STATE_DIR / f"{name}.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
@@ -2334,7 +2383,7 @@ def cleanup_unpublished_creation(name: str, disk: Path, owned: Dict[Path, os.sta
 
 
 def check_new_artifacts(name: str, disk: Path) -> None:
-    for path in (disk, disk.with_suffix(disk.suffix + ".tmp"), CLOUD_DIR / name, snapshot_dir(name)):
+    for path in (disk, disk.with_suffix(disk.suffix + ".tmp"), CLOUD_DIR / name, snapshot_dir(name), PROVISIONING_DIR / f"{name}.yaml"):
         if path.exists() or path.is_symlink():
             raise KVMError(f"Existing artifacts at {path}; inspect and recover them before retrying {name}")
 
@@ -2361,6 +2410,8 @@ def check_create_state(name: str, disk: Path) -> None:
                 raise KVMError(
                     f"Existing artifacts at {artifact}; inspect and recover them before retrying {name}"
                 )
+    if NATIVE_CUTOVER_ENABLED:
+        raise KVMError(f"Existing managed state for {name}; archive it explicitly before native creation")
     log.warning(f"Stale managed state for {name}; it will be replaced only after successful creation")
 
 
@@ -2909,6 +2960,15 @@ def migration_report(args: argparse.Namespace, *, stage: bool) -> int:
     failed = False
     for name in names:
         try:
+            state = load_state(name)
+            if state and state.get("version") == 2:
+                validate_native_state(name, state)
+                native_inventory_network(name, state)
+                print(f"{name}: ACTIVE (native record; network identity verified)")
+                continue
+            policy = PROVISIONING_DIR / f"{name}.yaml"
+            if policy.exists() or policy.is_symlink():
+                raise KVMError("Inactive provisioning exists; inspect interrupted migration")
             files = prepare_native_migration(name)
             path = migration_stage_path(name)
             if path.exists() or path.is_symlink():
@@ -2933,7 +2993,55 @@ def migrate_stage_locked(args: argparse.Namespace) -> int:
     return migration_report(args, stage=True)
 
 
+def activate_native_migration(name: str) -> None:
+    """Activate a fresh staged candidate; state is the sole cutover marker."""
+    require_native_cutover()
+    validate_native_directories()
+    current = load_state(name)
+    if current and current.get("version") == 2:
+        native_lifecycle_context(name, current)
+        print(f"{name}: ACTIVE (already migrated)")
+        return
+    files = prepare_native_migration(name)
+    if not compare_migration_stage(migration_stage_path(name), files):
+        raise KVMError("Missing or stale staged migration; prepare again after review")
+    policy_path = PROVISIONING_DIR / f"{name}.yaml"
+    state_path = STATE_DIR / f"{name}.json"
+    if policy_path.exists() or policy_path.is_symlink():
+        raise KVMError("Provisioning already exists; inspect interrupted migration before retrying")
+    if state_path.read_bytes() != files["legacy-state.json"]:
+        raise KVMError("Legacy state changed before migration activation")
+    publish_native_record(policy_path, files["provisioning.yaml"])
+    # Revalidate all inputs after publication. Leave the staged backup and
+    # inactive policy intact on error for explicit recovery; no dual-write.
+    if prepare_native_migration(name) != files:
+        raise KVMError("Migration inputs changed; inactive provisioning retained for recovery")
+    replace_record_bytes(state_path, files["state.json"])
+    print(f"{name}: ACTIVE (native provisioning; legacy backup retained)")
+
+
+@lifecycle_exclusive
+def migrate_activate_locked(args: argparse.Namespace) -> int:
+    require_native_cutover()
+    require_commands(["virsh"])
+    failed = False
+    for name in migration_names(args):
+        try:
+            activate_native_migration(name)
+        except (KVMError, OSError, subprocess.CalledProcessError) as exc:
+            eprint(f"{name}: BLOCKED: {exc}")
+            failed = True
+    return int(failed)
+
+
 def cmd_migrate(args: argparse.Namespace) -> int:
+    if args.migration_command == "activate":
+        require_native_cutover()
+        if args.dry_run:
+            raise KVMError("Use migrate status and migrate prepare --dry-run for preflight")
+        if not args.yes:
+            raise KVMError("Migration activation requires --yes")
+        return migrate_activate_locked(args)
     if args.migration_command == "status" or args.dry_run:
         return migration_report(args, stage=False)
     if not args.yes:
@@ -2968,6 +3076,9 @@ def cmd_create(args: argparse.Namespace) -> int:
     require_cloud_seed_generator()
     ensure_dirs()
     name = cfg["vm"]["name"]
+    if NATIVE_CUTOVER_ENABLED:
+        validate_native_directories()
+        project_provisioning(cfg, p.parent)
     if domain_exists(name):
         raise KVMError(f"Domain already exists: {name}")
     disk = VM_DIR / f"{name}.qcow2"
@@ -3019,7 +3130,10 @@ def cmd_create(args: argparse.Namespace) -> int:
         raise
 
     print(f"Created VM: {name}")
-    print(f"Definition: {DEF_DIR / (name + '.yaml')}")
+    if NATIVE_CUTOVER_ENABLED:
+        print(f"Provisioning: {PROVISIONING_DIR / (name + '.yaml')}")
+    else:
+        print(f"Definition: {DEF_DIR / (name + '.yaml')}")
     print(f"Disk:       {disk}")
     if not args.no_start and cfg["vm"]["start"]:
         print(f"Console:    kvm-vm console {name}")
@@ -3080,6 +3194,9 @@ def cmd_clone(args: argparse.Namespace) -> int:
     if cfg["network"]["mac"] == "auto":
         cfg["network"]["mac"] = generate_mac(exclude=existing_macs())
     resolve_ssh_keys(cfg["cloud_init"]["ssh_authorized_keys"], p.parent)
+    if NATIVE_CUTOVER_ENABLED:
+        validate_native_directories()
+        project_provisioning(cfg, p.parent)
 
     if not src_disk.is_file():
         raise KVMError(f"Clone currently supports regular file-backed system disks only: {src_disk}")
@@ -4187,6 +4304,8 @@ def load_snapshot_record(name: str) -> Optional[Dict[str, Any]]:
             raise ValueError("unknown Snapshot status")
         if "version" in record and (type(record["version"]) is not int or record["version"] != 1):
             raise ValueError("unsupported Snapshot record version")
+        if "management_version" in record and (type(record["management_version"]) is not int or record["management_version"] not in (1, 2)):
+            raise ValueError("unsupported Snapshot management version")
         if "vm" in record and record["vm"] != name:
             raise ValueError("Snapshot record belongs to another VM")
         if "warnings" in record and (not isinstance(record["warnings"], list)
@@ -4340,6 +4459,8 @@ def snapshot_target(name: str) -> Dict[str, Any]:
     if not domain_exists(name):
         raise KVMError(f"Domain does not exist: {name}")
     state = load_state(name)
+    if state and state.get("version") == 2:
+        return native_lifecycle_context(name, state)[0]
     if not state or not state.get("definition") or not Path(state["definition"]).is_file():
         raise KVMError(f"Snapshots support kvm-vm managed VMs with their effective definition: {name}")
     return state
@@ -4378,14 +4499,190 @@ def snapshot_devices(name: str) -> Tuple[str, List[str], str, str]:
     return system, cdroms, root.findtext("uuid") or "", xml
 
 
-def capture_snapshot_artifacts(name: str, state: Dict[str, Any], xml: str) -> None:
-    """Copy the configuration a later rollback needs into the new record directory."""
-    directory = snapshot_dir(name)
+def recovery_artifact_digests(directory: Path) -> Dict[str, str]:
+    """Hash management artifacts only (never guest disks); refuse symlinks."""
+    paths = [directory / name for name in ("domain.xml", "state.json", "provisioning.yaml")]
+    cloud = directory / "cloud"
+    if not trusted_template_path(cloud, directory=True):
+        raise KVMError("Missing recovery cloud directory")
+    for item in sorted(cloud.rglob("*")):
+        if not trusted_template_path(item, directory=item.is_dir()):
+            raise KVMError(f"Unsafe recovery artifact: {item}")
+        if item.is_file():
+            paths.append(item)
+    digests = {}
+    for item in paths:
+        if not trusted_template_path(item, directory=False):
+            raise KVMError(f"Missing recovery artifact: {item}")
+        with item.open("rb") as stream:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        digests[item.relative_to(directory).as_posix()] = digest.hexdigest()
+    return digests
+
+
+def seal_native_management(directory: Path, name: str, identity: str) -> None:
+    manifest = {"version": 1, "management_version": 2, "name": name, "uuid": identity,
+                "sha256": recovery_artifact_digests(directory)}
+    publish_native_record(directory / "management.json", native_state_bytes(manifest))
+
+
+def read_native_management(directory: Path, name: str):
+    """Read a sealed native management bundle without trusting source host paths.
+
+    This is a format/integrity validator, not authorization to restore.
+    The destination must separately verify identity, ownership and collisions.
+    """
+    manifest_path = directory / "management.json"
+    if not trusted_template_path(manifest_path, directory=False):
+        raise KVMError("Missing native management manifest")
+    try:
+        manifest = json.loads(manifest_path.read_text())
+    except (OSError, ValueError) as exc:
+        raise KVMError("Unreadable native management manifest") from exc
+    if (not isinstance(manifest, dict) or manifest.get("version") != 1
+            or manifest.get("management_version") != 2 or manifest.get("name") != name
+            or manifest.get("sha256") != recovery_artifact_digests(directory)):
+        raise KVMError("Native management manifest or artifact digest mismatch")
+    try:
+        state = validate_native_state(name, json.loads((directory / "state.json").read_text()))
+        policy = validate_provisioning(yaml_load(directory / "provisioning.yaml"))
+        root = ET.parse(directory / "domain.xml").getroot()
+    except (OSError, ValueError, ET.ParseError, yaml.YAMLError) as exc:
+        raise KVMError("Unreadable native management artifact") from exc
+    if root.findtext("name") != name or root.findtext("uuid") != state["uuid"] or manifest.get("uuid") != state["uuid"]:
+        raise KVMError("Captured native domain identity mismatch")
+    for key, device in (("disk", "disk"), ("seed", "cdrom")):
+        matches = [item for item in root.findall(f"./devices/disk[@device='{device}']")
+                   if item.get("type") == "file" and item.find("source") is not None
+                   and item.find("source").get("file") == state[key]]
+        if len(matches) != 1:
+            raise KVMError(f"Captured native {key} attachment mismatch")
+    native_operation_config(name, state, policy, root)
+    cloud = directory / "cloud"
+    if (not (cloud / "seed.img").is_file() or not (cloud / "meta-data").is_file()
+            or yaml_load(cloud / "meta-data").get("instance-id") != state["instance_id"]):
+        raise KVMError("Captured cloud-init identity mismatch")
+    return state, policy, root
+
+
+def plan_native_management_restore(name: str, directory: Path, disk: Path, cloud: Path,
+                                   *, machine: str, emulator: str):
+    """Pure mapping for the documented single-disk BIOS/q35 backup profile.
+
+    Never follow source-host resource paths. Do not define a domain, publish
+    state, or imply that the destination has compatible hardware or networking.
+    """
+    state, policy, root = read_native_management(directory, name)
+    if (disk != VM_DIR / f"{name}.qcow2" or cloud != CLOUD_DIR / name
+            or not disk.is_absolute() or not cloud.is_absolute()):
+        raise KVMError("Restore destination is outside canonical managed paths")
+    os_type = root.find("./os/type")
+    emu = root.find("./devices/emulator")
+    if (os_type is None or os_type.get("arch") != "x86_64" or os_type.text != "hvm"
+            or not (os_type.get("machine", "") == "q35" or os_type.get("machine", "").startswith("pc-q35-"))
+            or not (machine == "q35" or machine.startswith("pc-q35-"))
+            or emu is None or not Path(emulator).is_absolute()):
+        raise KVMError("Restore mapping requires a compatible x86-64 q35 BIOS profile")
+    if any(root.find(path) is not None for path in ("./os/loader", "./os/nvram", "./os/kernel", "./os/initrd",
+                                                    "./devices/tpm", "./devices/hostdev", "./devices/filesystem",
+                                                    "./memoryBacking", "./sysinfo")):
+        raise KVMError("Unsupported host-specific device or firmware in native restore")
+    devices = root.findall("./devices/disk")
+    if len(devices) != 2 or len(root.findall("./devices/interface")) != 1:
+        raise KVMError("Native restore profile requires one system disk, one seed and one NIC")
+    for item in devices:
+        source = item.find("source")
+        if item.get("type") != "file" or source is None or set(source.attrib) - {"file", "index"}:
+            raise KVMError("Unsupported restore disk source")
+        if item.find("./backingStore/source") is not None or item.find("mirror") is not None or item.find("encryption") is not None:
+            raise KVMError("Unsupported restore disk dependency")
+        if item.get("device") == "disk" and source.get("file") == state["disk"]:
+            driver = item.find("driver")
+            if driver is None or driver.get("type") != "qcow2" or item.find("readonly") is not None or item.find("shareable") is not None:
+                raise KVMError("Native restore requires an unshared writable QCOW2 system disk")
+            source.set("file", str(disk))
+        elif item.get("device") == "cdrom" and source.get("file") == state["seed"] and item.find("readonly") is not None:
+            source.set("file", str(cloud / "seed.img"))
+        else:
+            raise KVMError("Unexpected disk or seed in native restore")
+    os_type.set("machine", machine)
+    emu.text = emulator
+    state.update(disk=str(disk), cloud_dir=str(cloud), seed=str(cloud / "seed.img"))
+    return validate_native_state(name, state), policy, root
+
+
+def capture_management_artifacts(name: str, state: Dict[str, Any], xml: str, directory: Path) -> None:
+    """Copy management records into a new, private directory."""
     (directory / "domain.xml").write_text(xml, encoding="utf-8")
-    shutil.copy2(state["definition"], directory / "effective.yaml")
+    if state.get("version") == 2:
+        native, policy, root = native_lifecycle_context(name, state)
+        if ET.tostring(ET.fromstring(xml)) != ET.tostring(root):
+            raise KVMError("Native snapshot configuration changed before capture")
+        (directory / "provisioning.yaml").write_bytes(native_policy_bytes(policy))
+        (directory / "provisioning.yaml").chmod(0o600)
+    else:
+        shutil.copy2(state["definition"], directory / "effective.yaml")
     shutil.copy2(STATE_DIR / f"{name}.json", directory / "state.json")
     if state.get("cloud_dir") and Path(state["cloud_dir"]).is_dir():
-        shutil.copytree(state["cloud_dir"], directory / "cloud")
+        cloud = Path(state["cloud_dir"])
+        if state.get("version") == 2:
+            if cloud.is_symlink() or any(item.is_symlink() or not (item.is_file() or item.is_dir())
+                                         for item in cloud.rglob("*")):
+                raise KVMError("Unsafe native cloud-init artifact tree")
+        shutil.copytree(cloud, directory / "cloud")
+    if state.get("version") == 2:
+        seal_native_management(directory, name, state["uuid"])
+        read_native_management(directory, name)
+
+
+def capture_snapshot_artifacts(name: str, state: Dict[str, Any], xml: str) -> None:
+    capture_management_artifacts(name, state, xml, snapshot_dir(name))
+
+
+@lifecycle_exclusive
+def cmd_backup_capture_management(args: argparse.Namespace) -> int:
+    """Capture a native management bundle, not a disk backup or a recovery point."""
+    require_native_cutover()
+    require_commands(["virsh"])
+    name = args.name
+    state = load_state(name)
+    if not state or state.get("version") != 2:
+        raise KVMError("Native backup management capture requires a managed native VM")
+    state, _, root = native_lifecycle_context(name, state)
+    if len(root.findall("./devices/disk[@device='disk']")) != 1:
+        raise KVMError("Native backup management capture currently requires a single system disk")
+    if any(root.find(path) is not None for path in ("os/loader", "os/nvram", "devices/tpm", "devices/hostdev")):
+        raise KVMError("Native backup management capture requires the BIOS-only recovery profile")
+    target = Path(args.directory).absolute()
+    if not trusted_template_path(target.parent, directory=True):
+        raise KVMError("Missing trusted backup destination parent")
+    if target.exists() or target.is_symlink():
+        raise KVMError("Backup management destination already exists")
+    temp = Path(tempfile.mkdtemp(prefix=".native-management-", dir=target.parent))
+    try:
+        capture_management_artifacts(name, state, ET.tostring(root, encoding="unicode"), temp)
+        if read_domain_config(name).findtext("uuid") != state["uuid"] or ET.tostring(read_domain_config(name)) != ET.tostring(root):
+            raise KVMError("Domain configuration changed during backup management capture")
+        if load_state(name) != state or read_provisioning(name) != validate_provisioning(yaml_load(temp / "provisioning.yaml")):
+            raise KVMError("Native management records changed during capture")
+        if target.exists() or target.is_symlink():
+            raise KVMError("Backup management destination appeared during capture")
+        os.rename(temp, target)
+        sync_native_path(target.parent)
+    finally:
+        if temp.exists():
+            shutil.rmtree(temp)
+    print(f"Captured native management artifacts: {target}; pair with a separately verified disk backup")
+    return 0
+
+
+def cmd_backup_check_management(args: argparse.Namespace) -> int:
+    """Verify the native bundle independently of the source libvirt host."""
+    state, _, _ = read_native_management(Path(args.directory).absolute(), args.name)
+    print(f"Native management bundle verified: {args.name} UUID={state['uuid']}; disk backup and destination not verified")
+    return 0
 
 
 def error_detail(exc: BaseException) -> str:
@@ -4446,7 +4743,9 @@ def cmd_snapshot_create(args: argparse.Namespace) -> int:
     }
     # The record exists before any change, so a later interruption is always visible.
     snapshot_dir(name).parent.mkdir(parents=True, exist_ok=True)
-    snapshot_dir(name).mkdir()
+    snapshot_dir(name).mkdir(mode=0o700)
+    if state.get("version") == 2:
+        record["management_version"] = 2
     save_snapshot_record(name, record)
     command = ["virsh", "-c", LIBVIRT_URI, "snapshot-create-as", name, snapshot,
                "--description", "kvm-vm short-lived Snapshot", "--disk-only", "--atomic",
@@ -4601,6 +4900,7 @@ def cmd_snapshot_delete(args: argparse.Namespace) -> int:
         raise KVMError(f"{name} has no kvm-vm Snapshot")
     if info["kind"] == "foreign":
         raise KVMError("\n".join(snapshot_report(name, info)))
+    verify_native_snapshot_record(name, record)
     checkpoints = backup_checkpoints(name)
     if checkpoints:
         raise KVMError(f"Backup checkpoints were created for {name} while it has a Snapshot "
@@ -4658,12 +4958,90 @@ def replace_file(source: Path, target: Path) -> None:
     os.replace(tmp, target)
 
 
+def verify_native_snapshot_record(name: str, record: Dict[str, Any]) -> None:
+    """Check snapshot identity before destructive merge/rollback operations.
+
+    The normal native resource verifier intentionally rejects overlays. Here
+    the existing snapshot topology checker verifies the exact overlay/base.
+    """
+    active = load_state(name)
+    native = bool(active and active.get("version") == 2)
+    captured_native = record.get("management_version") == 2
+    if not native and not captured_native:
+        return
+    require_native_cutover()
+    if not native or not captured_native:
+        raise KVMError("Snapshot management version differs from active state; manual recovery required")
+    active = validate_native_state(name, active)
+    check_native_reinstall_pending(name, active)
+    directory = snapshot_dir(name)
+    if not trusted_template_path(STATE_DIR / f"{name}.json", directory=False):
+        raise KVMError("Missing active native state")
+    read_provisioning(name)
+    captured, _, root = read_native_management(directory, name)
+    verify_native_resources(name, captured, root)
+    if (active["uuid"] != captured["uuid"] or record.get("uuid") != active["uuid"]
+            or record.get("base") != active["disk"]
+            or any(active[k] != captured[k] for k in ("disk", "seed", "cloud_dir", "primary_nic"))
+            or Path(active["disk"]) != VM_DIR / f"{name}.qcow2"
+            or Path(active["cloud_dir"]) != CLOUD_DIR / name):
+        raise KVMError("Native snapshot identity or ownership mismatch")
+    expected_overlay = Path(active["disk"]).with_name(f"{name}.{record['snapshot']}.qcow2")
+    if (not re.fullmatch(r"kvm-vm-[0-9]{8}T[0-9]{6}Z", record["snapshot"])
+            or Path(record.get("overlay", "")) != expected_overlay):
+        raise KVMError("Unexpected native snapshot overlay path")
+    for inactive in (True, False):
+        current = read_domain_config(name, inactive=inactive)
+        if current.findtext("uuid") != active["uuid"]:
+            raise KVMError("Native snapshot domain UUID mismatch")
+    # Existing active seed files may have libvirt DAC ownership, but never
+    # follow a symlink or copy through an untrusted destination directory.
+    cloud = Path(active["cloud_dir"])
+    if cloud.is_symlink() or not cloud.is_dir() or cloud.resolve() != cloud:
+        raise KVMError("Unsafe active cloud-init directory")
+    for item in cloud.rglob("*"):
+        if item.is_symlink() or not (item.is_file() or item.is_dir()):
+            raise KVMError("Unsafe active cloud-init artifact")
+
+
+def native_cloud_file_set(directory: Path) -> set:
+    return {item.relative_to(directory) for item in directory.rglob("*") if item.is_file()}
+
+
+def restore_native_cloud_file(source: Path, target: Path) -> None:
+    """Preserve destination DAC ownership, using private atomic staging."""
+    old = target.lstat()
+    if not stat.S_ISREG(old.st_mode) or target.resolve() != target:
+        raise KVMError(f"Unsafe cloud-init rollback target: {target}")
+    fd, filename = tempfile.mkstemp(prefix=".native-cloud-rollback-", dir=target.parent)
+    temp = Path(filename)
+    try:
+        with os.fdopen(fd, "wb") as stream, source.open("rb") as original:
+            os.fchown(stream.fileno(), old.st_uid, old.st_gid)
+            os.fchmod(stream.fileno(), stat.S_IMODE(old.st_mode))
+            shutil.copyfileobj(original, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, target)
+        sync_native_path(target.parent)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def reinstate_snapshot_artifacts(name: str) -> None:
     """Put the captured definition, state manifest and cloud-init files back in place."""
     directory = snapshot_dir(name)
     captured = json.loads((directory / "state.json").read_text(encoding="utf-8"))
-    replace_file(directory / "effective.yaml", Path(captured["definition"]))
-    replace_file(directory / "state.json", STATE_DIR / f"{name}.json")
+    if captured.get("version") == 2:
+        validate_native_state(name, captured)
+        replace_record_bytes(PROVISIONING_DIR / f"{name}.yaml",
+                             native_policy_bytes(yaml_load(directory / "provisioning.yaml")))
+    else:
+        replace_file(directory / "effective.yaml", Path(captured["definition"]))
+    if captured.get("version") == 2:
+        replace_record_bytes(STATE_DIR / f"{name}.json", native_state_bytes(captured))
+    else:
+        replace_file(directory / "state.json", STATE_DIR / f"{name}.json")
     cloud = directory / "cloud"
     if cloud.is_dir() and captured.get("cloud_dir"):
         reinstated = []
@@ -4671,7 +5049,10 @@ def reinstate_snapshot_artifacts(name: str) -> None:
             if source.is_file():
                 target = Path(captured["cloud_dir"]) / source.relative_to(cloud)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                replace_file(source, target)
+                if captured.get("version") == 2:
+                    restore_native_cloud_file(source, target)
+                else:
+                    replace_file(source, target)
                 reinstated.append(target)
         restore_selinux(reinstated)
 
@@ -4701,6 +5082,11 @@ def cmd_snapshot_rollback(args: argparse.Namespace) -> int:
     if info["kind"] != "ready":
         raise KVMError(f"Only a ready Snapshot can be rolled back; nothing was changed.\n"
                        + "\n".join(snapshot_report(name, info)))
+    verify_native_snapshot_record(name, record)
+    if record.get("management_version") == 2:
+        active = load_state(name)
+        if native_cloud_file_set(Path(active["cloud_dir"])) != native_cloud_file_set(snapshot_dir(name) / "cloud"):
+            raise KVMError("Native cloud-init file set changed; reconcile before snapshot rollback")
     checkpoints = backup_checkpoints(name)
     if checkpoints:
         raise KVMError(f"Backup checkpoints exist for {name} ({', '.join(checkpoints)}). They track changes made "
@@ -4727,11 +5113,16 @@ def cmd_snapshot_rollback(args: argparse.Namespace) -> int:
     save_snapshot_record(name, record)
     try:
         if is_running_state(domain_state(name)):
-            run(["virsh", "-c", LIBVIRT_URI, "destroy", name], capture=True)
+            run(["virsh", "-c", LIBVIRT_URI, "destroy", record["uuid"] if record.get("management_version") == 2 else name], capture=True)
+        if record.get("management_version") == 2:
+            if domain_state(name) != "shut off" or read_domain_config(name).findtext("uuid") != record["uuid"]:
+                raise KVMError("Native snapshot rollback requires the original domain to be shut off")
         reinstate_snapshot_artifacts(name)
         run(["virsh", "-c", LIBVIRT_URI, "define", str(snapshot_dir(name) / "domain.xml")], capture=True)
         if not on_base(disk_topology(name), base):
             raise KVMError(f"the redefined VM does not use {base}")
+        if record.get("management_version") == 2:
+            native_lifecycle_context(name, load_state(name))
         if snapshot in libvirt_snapshots(name):
             remove_libvirt_snapshot_metadata(name, snapshot)
         kept = overlay.exists() and not remove_unreferenced_overlay(name, overlay)
@@ -5914,6 +6305,15 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--until", metavar="CHECKPOINT",
                    help="Recovery point to restore, e.g. virtnbdbackup.1 (default: the whole history)")
     b.set_defaults(func=cmd_backup_check)
+    b = bsp.add_parser("check-management", help="Verify a sealed native management bundle (not the disk backup)")
+    b.add_argument("name")
+    b.add_argument("directory")
+    b.set_defaults(func=cmd_backup_check_management)
+    if NATIVE_CUTOVER_ENABLED:
+        b = bsp.add_parser("capture-management", help="Capture native management artifacts for an external backup")
+        b.add_argument("name")
+        b.add_argument("directory")
+        b.set_defaults(func=cmd_backup_capture_management)
 
     q = sp.add_parser("reset-password", help="Generate and reset the managed guest user's password through QGA")
     q.add_argument("name", help="Managed running VM name")
@@ -5975,7 +6375,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     q = sp.add_parser("migrate", help="Prepare v3 migration candidates (does not activate them)")
     msp = q.add_subparsers(dest="migration_command", required=True)
-    for action in ("status", "prepare"):
+    for action in (("status", "prepare", "activate") if NATIVE_CUTOVER_ENABLED else ("status", "prepare")):
         m = msp.add_parser(action)
         group = m.add_mutually_exclusive_group(required=True)
         group.add_argument("name", nargs="?")
