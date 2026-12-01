@@ -254,3 +254,10 @@ See [Testing](tests/README.md) for the real-host tests.
 ## License
 
 GPL-3.0. See [LICENSE](LICENSE).
+
+### v3 development preview
+
+The `feat/libvirt-native-management` development branch includes **inactive**
+migration candidate preparation. Existing VM management still uses v2 records.
+Do not activate or install staged candidates as live records. See the
+v3 handoff and [ADR 0008](docs/adr/0008-libvirt-native-management.md).
