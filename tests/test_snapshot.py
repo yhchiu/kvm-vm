@@ -310,11 +310,12 @@ def test_failure_after_freeze_thaws_the_guest_and_creates_nothing(host):
 
 
 def test_ctrl_c_and_sigterm_are_ignored_while_the_guest_is_frozen(host):
+    original = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
     assert create() == 0
     # snapshot-list here is the check after the thaw, the last step before the record is ready.
     for action in ("domfsfreeze", "snapshot-create-as", "domfsthaw", "snapshot-list"):
         assert host.signals[action] == (signal.SIG_IGN, signal.SIG_IGN), action
-    assert signal.getsignal(signal.SIGINT) is not signal.SIG_IGN, "handlers are put back afterwards"
+    assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == original, "handlers are put back afterwards"
     assert not host.frozen and record()["status"] == "ready"
 
 
