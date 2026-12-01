@@ -219,5 +219,5 @@ GPL-3.0，詳見 [LICENSE](LICENSE)。
 
 `feat/libvirt-native-management` 開發分支提供**不啟用**的遷移候選資料準備功能及受切換閘門保護的原生生命週期實作。
 現有 VM 管理仍使用 v2 格式；請勿將候選檔案直接複製至正式資料路徑。
-Phase 7–8 已加入受閘門保護的新版資料發布、Snapshot 管理及 Backup 管理資料轉接；跨主機原生還原與正式切換仍未完成。
-詳見 Phase 7–8 Handoff、Phase 5–6 Handoff、Phase 3–4 Handoff、Phase 0–2 Handoff 與 [ADR 0008](docs/adr/0008-libvirt-native-management.md)。
+Phase 7–8 已加入受閘門保護的新版資料發布、Snapshot 管理及 Backup 管理資料轉接。Phase 8.5 已實作受閘門保護的 Native Restore、有限制的跨 OS Reinstall 及共用生命週期鎖；實機驗收與正式切換仍未完成。
+詳見 Phase 8.5 Handoff、Phase 7–8 Handoff、Phase 5–6 Handoff、Phase 3–4 Handoff、Phase 0–2 Handoff 與 [ADR 0008](docs/adr/0008-libvirt-native-management.md)。
