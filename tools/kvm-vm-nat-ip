@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import ipaddress
 import json
 import os
@@ -95,27 +94,21 @@ def require_commands(names: Sequence[str]) -> None:
 
 @contextlib.contextmanager
 def nat_ip_lock() -> Iterator[None]:
+    # Share the main manager's directory lock. Hooks must not acquire it:
+    # libvirt can invoke them synchronously while a lifecycle command owns it.
     sdir = state_dir()
+    lock = sdir / ".lifecycle-lock"
     try:
         sdir.mkdir(parents=True, exist_ok=True)
+        lock.mkdir()
     except OSError as exc:
-        raise NatIpError(f"Cannot create state directory {sdir}: {exc}") from exc
-    lock_path = sdir / ".nat-ip-lock"
+        raise NatIpError(f"Cannot acquire lifecycle lock {lock}: {exc}; inspect before removing it") from exc
     try:
-        fh = lock_path.open("a+", encoding="utf-8")
-    except OSError as exc:
-        raise NatIpError(f"Cannot open lock file {lock_path}: {exc}") from exc
-    try:
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise NatIpError(f"Another kvm-vm-nat-ip operation is in progress ({lock_path})") from exc
+        (lock / "owner").write_text(f"pid={os.getpid()} command=kvm-vm-nat-ip\n", encoding="utf-8")
         yield
     finally:
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        finally:
-            fh.close()
+        (lock / "owner").unlink(missing_ok=True)
+        lock.rmdir()
 
 
 def validate_vm_name(name: str) -> str:

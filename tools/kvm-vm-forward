@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import ipaddress
 import json
@@ -140,27 +139,21 @@ def require_commands(names: Sequence[str]) -> None:
 
 @contextlib.contextmanager
 def forward_lock() -> Iterator[None]:
+    # Share the main manager's directory lock. Hooks must not acquire it:
+    # libvirt can invoke them synchronously while a lifecycle command owns it.
     sdir = state_dir()
+    lock = sdir / ".lifecycle-lock"
     try:
         sdir.mkdir(parents=True, exist_ok=True)
+        lock.mkdir()
     except OSError as exc:
-        raise ForwardError(f"Cannot create state directory {sdir}: {exc}") from exc
-    lock_path = sdir / ".forward-lock"
+        raise ForwardError(f"Cannot acquire lifecycle lock {lock}: {exc}; inspect before removing it") from exc
     try:
-        fh = lock_path.open("a+", encoding="utf-8")
-    except OSError as exc:
-        raise ForwardError(f"Cannot open lock file {lock_path}: {exc}") from exc
-    try:
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ForwardError(f"Another kvm-vm-forward operation is in progress ({lock_path})") from exc
+        (lock / "owner").write_text(f"pid={os.getpid()} command=kvm-vm-forward\n", encoding="utf-8")
         yield
     finally:
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        finally:
-            fh.close()
+        (lock / "owner").unlink(missing_ok=True)
+        lock.rmdir()
 
 
 def atomic_write_text(path: Path, content: str, mode: int) -> None:
