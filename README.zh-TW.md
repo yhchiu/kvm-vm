@@ -217,6 +217,6 @@ GPL-3.0，詳見 [LICENSE](LICENSE)。
 
 ### v3 開發預覽
 
-`feat/libvirt-native-management` 開發分支提供**不啟用**的遷移候選資料準備功能。
+`feat/libvirt-native-management` 開發分支提供**不啟用**的遷移候選資料準備功能及受切換閘門保護的原生生命週期實作。
 現有 VM 管理仍使用 v2 格式；請勿將候選檔案直接複製至正式資料路徑。
-詳見 v3 Handoff 與 [ADR 0008](docs/adr/0008-libvirt-native-management.md)。
+詳見 Phase 3–4 Handoff、Phase 0–2 Handoff 與 [ADR 0008](docs/adr/0008-libvirt-native-management.md)。
