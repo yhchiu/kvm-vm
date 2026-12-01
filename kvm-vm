@@ -8,6 +8,7 @@ standard libvirt/qemu tools instead of requiring libvirt Python bindings.
 from __future__ import annotations
 
 import argparse
+import copy
 import base64
 import binascii
 import datetime as dt
@@ -59,6 +60,7 @@ VM_DIR = Path(os.environ.get("KVM_VM_DISK_DIR", "/var/lib/libvirt/images/vm"))
 STATE_DIR = Path(os.environ.get("KVM_VM_STATE_DIR", "/var/lib/kvm-vm/state"))
 CLOUD_DIR = Path(os.environ.get("KVM_VM_CLOUD_DIR", "/var/lib/libvirt/images/cloud-init"))
 DEF_DIR = Path(os.environ.get("KVM_VM_DEF_DIR", "/etc/kvm-vm/definitions"))
+PROVISIONING_DIR = Path(os.environ.get("KVM_VM_PROVISIONING_DIR") or "/etc/kvm-vm/provisioning")
 TEMPLATE_DIR = Path(os.environ.get("KVM_VM_TEMPLATE_DIR") or "/etc/kvm-vm/templates")
 # The installer uses PREFIX/share; infer PREFIX for normal bin/sbin installs.
 _EXEC_DIR = Path(__file__).resolve().parent
@@ -581,6 +583,93 @@ fi
     return script
 
 
+def validate_ipv4_policy(ipv4: Dict[str, Any]) -> None:
+    method = ipv4.get("method", "dhcp")
+    if method not in {"dhcp", "static", "disabled"}:
+        raise KVMError("network.ipv4.method must be dhcp, static, or disabled")
+    if method == "static":
+        address = ipv4.get("address")
+        gateway = ipv4.get("gateway")
+        if not address or not gateway:
+            raise KVMError("Static IPv4 requires network.ipv4.address and gateway")
+        try:
+            iface = ipaddress.ip_interface(address)
+            gw = ipaddress.ip_address(gateway)
+            dns_addrs = [ipaddress.ip_address(dns) for dns in ipv4.get("dns", [])]
+        except ValueError as exc:
+            raise KVMError(f"Invalid IPv4 configuration: {exc}") from exc
+        if iface.version != 4 or gw.version != 4 or any(d.version != 4 for d in dns_addrs):
+            raise KVMError("Invalid IPv4 configuration: addresses must be IPv4")
+        if iface.ip.is_loopback or iface.ip.is_unspecified or iface.ip.is_multicast:
+            raise KVMError(f"Invalid static IPv4 address: {iface.ip}")
+        if iface.ip == gw:
+            raise KVMError(f"Static IPv4 address ({iface.ip}) cannot equal its gateway")
+        if iface.network.prefixlen < 31 and iface.ip in {iface.network.network_address, iface.network.broadcast_address}:
+            raise KVMError(
+                f"Static IPv4 address ({iface.ip}) cannot be the network or broadcast address of {iface.network}"
+            )
+
+
+def validate_ipv6_policy(ipv6: Dict[str, Any]) -> None:
+    if not isinstance(ipv6, dict) or ipv6.get("method", "disabled") not in {"dhcp", "static", "disabled"}:
+        raise KVMError("network.ipv6.method must be dhcp, static, or disabled")
+    if ipv6.get("method") == "static":
+        try:
+            address6 = ipv6["address"]
+            if not isinstance(address6, str) or "/" not in address6:
+                raise ValueError("CIDR prefix required")
+            iface6 = ipaddress.IPv6Interface(address6)
+            gateway6 = ipaddress.IPv6Address(ipv6["gateway"]) if ipv6.get("gateway") else None
+            dns6 = ipv6.get("dns", [])
+            if not isinstance(dns6, list):
+                raise ValueError("DNS must be a list")
+            for entry in dns6:
+                ipaddress.IPv6Address(entry)
+            if iface6.ip.is_unspecified or iface6.ip.is_multicast or iface6.ip.is_loopback or iface6.ip.is_link_local:
+                raise ValueError("Invalid static IPv6 host address")
+            if gateway6 and (gateway6 == iface6.ip or gateway6.is_unspecified or gateway6.is_multicast or gateway6.is_loopback):
+                raise ValueError("Invalid IPv6 gateway")
+        except (KeyError, ValueError, TypeError) as exc:
+            raise KVMError(f"Invalid IPv6 configuration: {exc}") from exc
+
+
+def normalize_cloud_policy(ci: Dict[str, Any]) -> Dict[str, Any]:
+    user = ci.get("user", "admin")
+    if not re.match(r"^[a-z_][a-z0-9_-]*[$]?$", user):
+        raise KVMError(f"Invalid cloud_init.user: {user}")
+    console_password = ci.get("console_password", False)
+    if type(console_password) is not bool:
+        raise KVMError("cloud_init.console_password must be a boolean")
+    if console_password and user == "root":
+        raise KVMError("Console password login requires a non-root management user")
+
+    ssh_port = ci.get("ssh_port", 22)
+    if type(ssh_port) is not int or not 1 <= ssh_port <= 65535:
+        raise KVMError("cloud_init.ssh_port must be an integer between 1 and 65535")
+
+    keys = ci.get("ssh_authorized_keys", [])
+    if not isinstance(keys, list):
+        raise KVMError("cloud_init.ssh_authorized_keys must be a list")
+    if not keys:
+        raise KVMError("cloud_init.ssh_authorized_keys must contain at least one key (use file:/path/to/key.pub or a literal public key)")
+
+    packages = ci.get("packages", [])
+    if not isinstance(packages, list):
+        raise KVMError("cloud_init.packages must be a list")
+
+    runcmd = ci.get("runcmd", [])
+    if not isinstance(runcmd, list):
+        raise KVMError("cloud_init.runcmd must be a list")
+
+    return {
+        "user": user, "console_password": console_password, "ssh_port": ssh_port,
+        "ssh_authorized_keys": keys, "package_update": bool(ci.get("package_update", False)),
+        "qemu_guest_agent": bool(ci.get("qemu_guest_agent", True)), "packages": packages,
+        "timezone": ci.get("timezone"), "runcmd": runcmd,
+        "maintenance": normalize_maintenance(ci.get("maintenance", {})),
+    }
+
+
 def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False) -> Dict[str, Any]:
     version = raw.get("version", 1)
     if version != 1:
@@ -719,79 +808,10 @@ def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False) -> Dic
     if env_dns:
         ipv4["dns"] = [d.strip() for d in env_dns.split(",") if d.strip()]
 
-    method = ipv4.get("method", "dhcp")
-    if method not in {"dhcp", "static", "disabled"}:
-        raise KVMError("network.ipv4.method must be dhcp, static, or disabled")
-    if method == "static":
-        address = ipv4.get("address")
-        gateway = ipv4.get("gateway")
-        if not address or not gateway:
-            raise KVMError("Static IPv4 requires network.ipv4.address and gateway")
-        try:
-            iface = ipaddress.ip_interface(address)
-            gw = ipaddress.ip_address(gateway)
-            dns_addrs = [ipaddress.ip_address(dns) for dns in ipv4.get("dns", [])]
-        except ValueError as exc:
-            raise KVMError(f"Invalid IPv4 configuration: {exc}") from exc
-        if iface.version != 4 or gw.version != 4 or any(d.version != 4 for d in dns_addrs):
-            raise KVMError("Invalid IPv4 configuration: addresses must be IPv4")
-        if iface.ip.is_loopback or iface.ip.is_unspecified or iface.ip.is_multicast:
-            raise KVMError(f"Invalid static IPv4 address: {iface.ip}")
-        if iface.ip == gw:
-            raise KVMError(f"Static IPv4 address ({iface.ip}) cannot equal its gateway")
-        if iface.network.prefixlen < 31 and iface.ip in {iface.network.network_address, iface.network.broadcast_address}:
-            raise KVMError(
-                f"Static IPv4 address ({iface.ip}) cannot be the network or broadcast address of {iface.network}"
-            )
-
+    validate_ipv4_policy(ipv4)
     ipv6 = network.get("ipv6") or {"method": "disabled"}
-    if not isinstance(ipv6, dict) or ipv6.get("method", "disabled") not in {"dhcp", "static", "disabled"}:
-        raise KVMError("network.ipv6.method must be dhcp, static, or disabled")
-    if ipv6.get("method") == "static":
-        try:
-            address6 = ipv6["address"]
-            if not isinstance(address6, str) or "/" not in address6:
-                raise ValueError("CIDR prefix required")
-            iface6 = ipaddress.IPv6Interface(address6)
-            gateway6 = ipaddress.IPv6Address(ipv6["gateway"]) if ipv6.get("gateway") else None
-            dns6 = ipv6.get("dns", [])
-            if not isinstance(dns6, list):
-                raise ValueError("DNS must be a list")
-            for entry in dns6:
-                ipaddress.IPv6Address(entry)
-            if iface6.ip.is_unspecified or iface6.ip.is_multicast or iface6.ip.is_loopback or iface6.ip.is_link_local:
-                raise ValueError("Invalid static IPv6 host address")
-            if gateway6 and (gateway6 == iface6.ip or gateway6.is_unspecified or gateway6.is_multicast or gateway6.is_loopback):
-                raise ValueError("Invalid IPv6 gateway")
-        except (KeyError, ValueError, TypeError) as exc:
-            raise KVMError(f"Invalid IPv6 configuration: {exc}") from exc
-
-    user = ci.get("user", "admin")
-    if not re.match(r"^[a-z_][a-z0-9_-]*[$]?$", user):
-        raise KVMError(f"Invalid cloud_init.user: {user}")
-    console_password = ci.get("console_password", False)
-    if type(console_password) is not bool:
-        raise KVMError("cloud_init.console_password must be a boolean")
-    if console_password and user == "root":
-        raise KVMError("Console password login requires a non-root management user")
-
-    ssh_port = ci.get("ssh_port", 22)
-    if type(ssh_port) is not int or not 1 <= ssh_port <= 65535:
-        raise KVMError("cloud_init.ssh_port must be an integer between 1 and 65535")
-
-    keys = ci.get("ssh_authorized_keys", [])
-    if not isinstance(keys, list):
-        raise KVMError("cloud_init.ssh_authorized_keys must be a list")
-    if not keys:
-        raise KVMError("cloud_init.ssh_authorized_keys must contain at least one key (use file:/path/to/key.pub or a literal public key)")
-
-    packages = ci.get("packages", [])
-    if not isinstance(packages, list):
-        raise KVMError("cloud_init.packages must be a list")
-
-    runcmd = ci.get("runcmd", [])
-    if not isinstance(runcmd, list):
-        raise KVMError("cloud_init.runcmd must be a list")
+    validate_ipv6_policy(ipv6)
+    cloud_policy = normalize_cloud_policy(ci)
 
     effective: Dict[str, Any] = {
         "version": 1,
@@ -827,20 +847,117 @@ def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False) -> Dic
             "ipv4": ipv4,
             "ipv6": ipv6,
         },
-        "cloud_init": {
-            "user": user,
-            "console_password": console_password,
-            "ssh_port": ssh_port,
-            "ssh_authorized_keys": keys,
-            "package_update": bool(ci.get("package_update", False)),
-            "qemu_guest_agent": bool(ci.get("qemu_guest_agent", True)),
-            "packages": packages,
-            "timezone": ci.get("timezone"),
-            "runcmd": runcmd,
-            "maintenance": normalize_maintenance(ci.get("maintenance", {})),
-        },
+        "cloud_init": cloud_policy,
     }
     return effective
+
+
+def validate_provisioning(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate v1 policy alone; never use template hardware defaults or env."""
+    def mapping(value, allowed, label):
+        if not isinstance(value, dict) or set(value) - set(allowed):
+            raise KVMError(f"Invalid or unsupported {label} fields")
+        return copy.deepcopy(value)
+
+    policy = mapping(raw, ("version", "image", "network", "cloud_init"), "provisioning")
+    if type(policy.get("version")) is not int or policy["version"] != 1:
+        raise KVMError("Unsupported provisioning version")
+    image = mapping(policy.get("image"), ("distro", "url", "path", "sha256", "os_variant"), "image")
+    for key, value in image.items():
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise KVMError(f"Invalid image.{key}")
+    if sum(bool(image.get(key)) for key in ("distro", "url", "path")) > 1:
+        raise KVMError("Specify at most one image source (clone may have none)")
+    if image.get("distro") and image["distro"] not in DISTROS:
+        raise KVMError("Unsupported provisioning distro")
+    if image.get("sha256") and not re.fullmatch(r"[a-fA-F0-9]{64}", image["sha256"]):
+        raise KVMError("Invalid image SHA256")
+    if image.get("path") and not Path(image["path"]).is_absolute():
+        raise KVMError("Provisioning image.path must be absolute")
+    network = mapping(policy.get("network"), ("ipv4", "ipv6"), "network")
+    for family, default, validator in (("ipv4", "dhcp", validate_ipv4_policy),
+                                       ("ipv6", "disabled", validate_ipv6_policy)):
+        cfg = mapping(network.get(family, {"method": default}),
+                      ("method", "address", "gateway", "dns"), family)
+        cfg.setdefault("method", default)
+        if not isinstance(cfg["method"], str):
+            raise KVMError(f"Invalid {family}.method")
+        if cfg.get("method") == "static" and (not isinstance(cfg.get("address"), str) or "/" not in cfg["address"]):
+            raise KVMError(f"Static {family} requires a CIDR address")
+        for field in ("address", "gateway"):
+            if field in cfg and cfg[field] is not None and not isinstance(cfg[field], str):
+                raise KVMError(f"Invalid {family}.{field}")
+        if "dns" in cfg and (not isinstance(cfg["dns"], list) or any(not isinstance(x, str) for x in cfg["dns"])):
+            raise KVMError(f"Invalid {family}.dns")
+        validator(cfg)
+        network[family] = cfg
+    ci = mapping(policy.get("cloud_init"), ("user", "console_password", "ssh_port", "ssh_authorized_keys",
+                 "package_update", "qemu_guest_agent", "packages", "timezone", "runcmd", "maintenance"), "cloud_init")
+    for key in ("console_password", "package_update", "qemu_guest_agent"):
+        if key in ci and type(ci[key]) is not bool:
+            raise KVMError(f"Invalid cloud_init.{key}")
+    if not isinstance(ci.get("user", "admin"), str):
+        raise KVMError("Invalid cloud_init.user")
+    ci = normalize_cloud_policy(ci)
+    for key in ci["ssh_authorized_keys"]:
+        if not isinstance(key, str) or not key.strip():
+            raise KVMError("Invalid SSH public key reference")
+        if key.startswith("file:") and not Path(key[5:]).is_absolute():
+            raise KVMError("Provisioning SSH key references must be absolute")
+        if not key.startswith(("file:", "ssh-", "ecdsa-", "sk-")):
+            raise KVMError("Invalid SSH public key reference")
+    return {"version": 1, "image": image, "network": network, "cloud_init": ci}
+
+
+def project_provisioning(cfg: Dict[str, Any], source_dir: Path) -> Dict[str, Any]:
+    """Project a normalized create/clone or legacy definition into v3 policy."""
+    if cfg.get("version") != 1:
+        raise KVMError("Unsupported legacy definition version")
+    try:
+        image = copy.deepcopy(cfg["storage"]["image"])
+        network = {key: copy.deepcopy(cfg["network"][key]) for key in ("ipv4", "ipv6") if key in cfg["network"]}
+        ci = copy.deepcopy(cfg["cloud_init"])
+        variant = cfg["vm"].get("os_variant")
+        if variant:
+            image["os_variant"] = variant
+        # Keep legacy file-reference behavior, but remove dependence on the
+        # location of the old YAML. Relative image paths were CWD-dependent;
+        # their original resolution is unknowable, so require operator review.
+        if image.get("path") and not Path(image["path"]).is_absolute():
+            raise KVMError("Relative legacy image path requires an absolute path before migration")
+        keys = ci.get("ssh_authorized_keys", [])
+        if not isinstance(keys, list):
+            raise KVMError("Invalid legacy SSH keys")
+        for i, key in enumerate(keys):
+            if isinstance(key, str) and key.startswith("file:"):
+                if key[5:].startswith("~"):
+                    raise KVMError("Legacy '~' SSH key reference requires an absolute path before migration")
+                keys[i] = "file:" + str(resolve_file_path(key[5:], source_dir).absolute())
+        ci["ssh_authorized_keys"] = keys
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise KVMError("Invalid legacy provisioning data") from exc
+    return validate_provisioning({"version": 1, "image": image, "network": network, "cloud_init": ci})
+
+
+def read_domain_config(name: str, *, inactive: bool = True) -> ET.Element:
+    """Read domain identity and native configuration without mutating libvirt."""
+    if not NAME_RE.fullmatch(name):
+        raise KVMError("Invalid domain name")
+    try:
+        root = ET.fromstring(output(["virsh", "-c", LIBVIRT_URI, "dumpxml", name] + (["--inactive"] if inactive else [])))
+        identity = str(uuid.UUID(root.findtext("uuid", "")))
+    except (ET.ParseError, ValueError) as exc:
+        raise KVMError(f"Invalid domain XML or UUID for {name}") from exc
+    if root.tag != "domain" or root.findtext("name") != name:
+        raise KVMError(f"Domain identity mismatch for {name}")
+    return root
+
+
+def provisioning_network_data(policy: Dict[str, Any], mac: str) -> Dict[str, Any]:
+    if not MAC_RE.fullmatch(mac):
+        raise KVMError("Invalid primary NIC MAC")
+    policy = validate_provisioning(policy)
+    return cloud_network_data({"network": {**policy["network"], "mac": mac}})
 
 
 def resolve_file_path(path_str: str, definition_dir: Optional[Path] = None) -> Path:
