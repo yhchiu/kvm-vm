@@ -124,7 +124,7 @@ def delta(a, b):
     return b[2] - a[2], b[3] - a[3]
 
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 ERRORS = (RuntimeError, OSError, ValueError, ET.ParseError, subprocess.TimeoutExpired)
 STATES = ('OK', 'OBSERVED', 'WARN', 'FAIL', 'UNKNOWN', 'SKIPPED')
 
@@ -701,7 +701,7 @@ def show_report(r):
 
 # Drift mode deliberately does not import the core CLI: its environment overrides
 # are provisioning inputs, not part of the saved definition being audited.
-DRIFT_STATES = ('MATCH', 'MISMATCH', 'UNKNOWN', 'SKIPPED', 'DHCP')
+DRIFT_STATES = ('MATCH', 'MISMATCH', 'UNKNOWN', 'SKIPPED', 'DHCP', 'DIFFERENT')
 NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,62}')
 
 
@@ -713,18 +713,43 @@ def drift_row(rows, field, scope, expected, actual=None, status=None, note=None)
     rows.append(row)
 
 
-def drift_definition(name, state_dir, yaml):
+def drift_core():
+    import importlib.machinery
+    import importlib.util
+    here = Path(__file__).resolve().parent
+    path = Path(os.environ.get('KVM_VM_CORE', str(here / 'kvm-vm')))
+    if not path.is_file() and here.name == 'tools' and 'KVM_VM_CORE' not in os.environ:
+        path = here.parent / 'kvm-vm'
+    if not path.is_absolute() or not path.is_file():
+        raise ValueError('Missing kvm-vm core')
+    loader = importlib.machinery.SourceFileLoader('kvm_vm_drift_native', str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    core = importlib.util.module_from_spec(spec)
+    loader.exec_module(core)
+    return core
+
+
+def drift_definition(name, state_dir, yaml, provisioning_dir=None):
     """Read only the registered effective definition, never a template."""
     path = state_dir / (name + '.json')
     try:
-        metadata = path.stat()
+        metadata = path.lstat()
     except FileNotFoundError:
         return None, None
     if not stat.S_ISREG(metadata.st_mode):
         raise ValueError('State is not a regular file')
     state = json.loads(path.read_text(encoding='utf-8'))
-    if not isinstance(state, dict) or state.get('managed_by') != 'kvm-vm' or state.get('name') != name or state.get('version') != 1:
+    if not isinstance(state, dict) or state.get('managed_by') != 'kvm-vm' or state.get('name') != name or type(state.get('version')) is not int or state.get('version') not in (1, 2):
         raise ValueError('Invalid kvm-vm ownership record')
+    if state['version'] == 2:
+        core = drift_core()
+        state = core.validate_native_state(name, state)
+        policy_path = (provisioning_dir or Path(os.environ.get('KVM_VM_PROVISIONING_DIR', '/etc/kvm-vm/provisioning'))) / (name + '.yaml')
+        if not core.trusted_template_path(path, directory=False):
+            raise ValueError('Unsafe native state')
+        if not core.trusted_template_path(policy_path, directory=False):
+            raise ValueError('Missing or unsafe provisioning')
+        return state, core.validate_provisioning(yaml.safe_load(policy_path.read_text(encoding='utf-8')))
     definition = Path(state['definition'])
     if not definition.is_absolute() or not definition.is_file():
         raise ValueError('Effective definition is missing or not an absolute regular file')
@@ -871,7 +896,132 @@ def drift_ip_rows(rows, cfg, addresses, reason=None):
                       'Dynamic/disabled configuration is not inferred from runtime addresses')
 
 
+def native_drift_resources(rows, root, state, scope):
+    disks, managed = drift_disk(root, state)
+    paths = [d.find('source').get('file') for d in disks if d.find('source') is not None and d.find('source').get('file')]
+    def known_chain(d):
+        if d.get('type') != 'file':
+            return False
+        backing = d.find('backingStore')
+        while backing is not None:
+            if not len(backing) and not backing.attrib:
+                return True
+            backing = backing.find('backingStore')
+        return False
+    complete = all(known_chain(d) for d in disks)
+    status = 'MATCH' if len(managed) == 1 else 'MISMATCH' if len(managed) > 1 or not disks or complete else 'UNKNOWN'
+    drift_row(rows, 'storage.system_disk', scope, state['disk'], paths, status,
+              'Source/backing chain identity; not capacity policy')
+    seeds = [d.find('source').get('file') for d in root.findall('./devices/disk[@device="cdrom"]') if d.find('source') is not None]
+    drift_row(rows, 'cloud_init.seed_attachment', scope, state['seed'], seeds,
+              'MATCH' if seeds.count(state['seed']) == 1 else 'MISMATCH',
+              'Attachment path only, not contents of running QEMU media')
+
+
+def native_drift_hardware(root, core, state, policy):
+    parsed = parse_domain(ET.tostring(root, encoding='unicode'))
+    vcpu = root.find('vcpu')
+    # CPU host-model expansion and memory balloon targets are intentionally
+    # excluded. Only comparable fields are reported, not a whole-XML diff.
+    try:
+        net = core.native_operation_config(state['name'], state, policy, root)['network']
+        nic = core.native_primary_nic(root, state['primary_nic'])
+        model = nic.find('model')
+        attachment = [net.get(k) for k in ('mode', 'bridge', 'parent', 'libvirt_network', 'mac')]
+        attachment.append(model.get('type') if model is not None else None)
+    except RuntimeError:
+        attachment = None
+    return {'vm.vcpus': parsed['vcpus'],
+            'vm.max_vcpus': int(vcpu.text) if vcpu is not None else None,
+            'vm.memory_bytes': parsed['max_memory_bytes'],
+            'vm.machine': parsed['machine'],
+            'network.primary_attachment': attachment,
+            'network.interface_count': len(root.findall('./devices/interface')),
+            'storage.disk_count': len(parsed['disks'])}
+
+
+def drift_native_domain(virsh, name, state, policy, no_guest):
+    core = drift_core()
+    rows = []
+    root = ET.fromstring(run(virsh + ['dumpxml', name, '--inactive']))
+    uuid = root.findtext('uuid')
+    drift_row(rows, 'domain.uuid', 'identity', state['uuid'], uuid, 'MATCH' if uuid == state['uuid'] else 'MISMATCH')
+    if root.findtext('name') != name or uuid != state['uuid']:
+        if root.findtext('name') != name:
+            drift_row(rows, 'domain.name', 'identity', name, root.findtext('name'), 'MISMATCH')
+        return dict(name=name, uuid=uuid, managed=True, state='unknown', drift=rows)
+    domstate = run(virsh + ['domstate', uuid]).strip()
+    native_drift_resources(rows, root, state, 'persistent')
+    for key in ('disk', 'seed'):
+        path = Path(state[key])
+        good = path.is_file() and path.resolve() == path
+        drift_row(rows, 'ownership.' + key, 'host', 'regular owned path', 'regular owned path' if good else 'missing or noncanonical')
+    try:
+        cfg = core.native_operation_config(name, state, policy, root)
+        mac = cfg['network']['mac']
+        drift_row(rows, 'network.primary_nic', 'persistent', 'unique binding', 'unique binding')
+    except RuntimeError:
+        mac = None
+        cfg = {'network': policy['network']}
+        drift_row(rows, 'network.primary_nic', 'persistent', 'unique binding', 'unresolved', 'MISMATCH')
+    live = None
+    if domstate not in ('shut off', 'shutoff'):
+        live = ET.fromstring(run(virsh + ['dumpxml', uuid]))
+        if live.findtext('uuid') != uuid or live.findtext('name') != name:
+            raise ValueError('Live domain identity changed')
+        native_drift_resources(rows, live, state, 'live')
+        persistent_hw = native_drift_hardware(root, core, state, policy)
+        live_hw = native_drift_hardware(live, core, state, policy)
+        for field, expected in persistent_hw.items():
+            actual = live_hw[field]
+            status = 'UNKNOWN' if expected is None or actual is None else 'MATCH' if expected == actual else 'DIFFERENT'
+            drift_row(rows, field, 'live-vs-config', expected, actual, status,
+                      'Informational; live-only/config-only changes may be intentional')
+    addresses, reason = None, 'Guest not running or guest query disabled'
+    if live is not None and domstate == 'running' and not no_guest and mac:
+        try:
+            live_mac = core.native_operation_config(name, state, policy, live)['network']['mac']
+            if live_mac == mac:
+                addresses = drift_guest_ips(virsh, uuid, mac)
+                reason = None if addresses is not None else 'Guest NIC/address data unavailable'
+            else:
+                reason = 'Live and persistent primary MAC differ'
+        except ERRORS + (KeyError, TypeError, AttributeError):
+            reason = 'Guest Agent or primary NIC unavailable'
+    drift_ip_rows(rows, cfg, addresses, reason)
+    # Inspect the host-side network config only, not the mounted seed image;
+    # do not emit user-data or any YAML contents into JSON or text reports.
+    cloud = Path(state['cloud_dir'])
+    for filename, field, expected in [('meta-data', 'cloud_init.instance_id', state['instance_id']),
+                                      ('network-config', 'cloud_init.network_config', 'matches policy')]:
+        status, actual = 'UNKNOWN', None
+        try:
+            path = cloud / filename
+            if not core.trusted_template_path(path, directory=False):
+                status, actual = 'MISMATCH', 'missing'
+            else:
+                data = core.yaml.safe_load(path.read_text(encoding='utf-8'))
+                if filename == 'meta-data':
+                    actual = 'matches state' if isinstance(data, dict) and data.get('instance-id') == expected else 'differs from state'
+                    expected = 'matches state'
+                    status = 'MATCH' if actual == expected else 'MISMATCH'
+                elif mac:
+                    actual = 'matches policy' if data == core.provisioning_network_data(policy, mac) else 'differs from policy'
+                    status = 'MATCH' if actual == expected else 'MISMATCH'
+        except (RuntimeError, OSError, ValueError, core.yaml.YAMLError):
+            pass
+        drift_row(rows, field, 'host-artifact', expected, actual, status,
+                  'Host-side file only; mounted media contents not verified')
+    drift_row(rows, 'cloud_init.seed_contents', 'host-artifact', 'matches policy', None, 'UNKNOWN',
+              'ISO contents and running file descriptor are not inspected')
+    if run(virsh + ['domstate', uuid]).strip() != domstate:
+        raise ValueError('Domain state changed during audit; retry')
+    return dict(name=name, uuid=uuid, state=domstate, managed=True, drift=rows)
+
+
 def drift_domain(virsh, name, state, cfg, no_guest):
+    if state['version'] == 2:
+        return drift_native_domain(virsh, name, state, cfg, no_guest)
     rows = []
     root = ET.fromstring(run(virsh + ['dumpxml', name, '--inactive']))
     uuid = root.findtext('uuid')
@@ -946,8 +1096,11 @@ def drift_main(args, ap):
         ap.error('--state-dir must be absolute')
     if args.uri == 'qemu:///session' and state_dir == Path('/var/lib/kvm-vm/state'):
         ap.error('For session drift checks, select the session-specific --state-dir')
+    provisioning_dir = Path(args.provisioning_dir)
+    if not provisioning_dir.is_absolute():
+        ap.error('--provisioning-dir must be absolute')
     virsh = ['virsh', '-c', args.uri]
-    report = dict(schema_version=1, version=VERSION, mode='drift', vms=[], errors=[])
+    report = dict(schema_version=2, version=VERSION, mode='drift', vms=[], errors=[])
     try:
         domains = set(run(virsh + ['list', '--all', '--name']).splitlines()) - {''}
         if args.vms:
@@ -970,15 +1123,15 @@ def drift_main(args, ap):
                 if not NAME_RE.fullmatch(name):
                     report['vms'].append(dict(name=name, managed=False, drift=[], note='Unsupported managed name'))
                     continue
-                state, cfg = drift_definition(name, state_dir, yaml)
+                state, cfg = drift_definition(name, state_dir, yaml, provisioning_dir)
                 if state is None:
                     report['vms'].append(dict(name=name, managed=False, drift=[], note='No kvm-vm ownership record'))
                 elif name not in domains:
                     rows = []
                     drift_row(rows, 'domain.exists', 'persistent', True, False)
-                    report['vms'].append(dict(name=name, managed=True, drift=rows))
+                    report['vms'].append(dict(name=name, managed=True, record_version=state['version'], drift=rows))
                 else:
-                    report['vms'].append(drift_domain(virsh, name, state, cfg, args.no_guest))
+                    report['vms'].append({**drift_domain(virsh, name, state, cfg, args.no_guest), 'record_version': state['version']})
             except ERRORS + (KeyError, TypeError, AttributeError, yaml.YAMLError):
                 # Do not print YAML parser errors: they can contain credentials.
                 report['errors'].append(f'{name}: unable to read or compare managed configuration; check state, YAML and libvirt access')
@@ -1008,8 +1161,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('vms', nargs='*', help='domain names/UUIDs; default all defined domains')
     ap.add_argument('--uri', default='qemu:///system', choices=['qemu:///system', 'qemu:///session'])
-    ap.add_argument('--drift', action='store_true', help='read-only saved definition vs libvirt/guest comparison')
+    ap.add_argument('--drift', action='store_true', help='read-only managed configuration and ownership comparison')
     ap.add_argument('--state-dir', default=os.environ.get('KVM_VM_STATE_DIR', '/var/lib/kvm-vm/state'), help='ownership record directory for --drift')
+    ap.add_argument('--provisioning-dir', default=os.environ.get('KVM_VM_PROVISIONING_DIR', '/etc/kvm-vm/provisioning'), help='native provisioning directory for --drift')
     ap.add_argument('--no-guest', action='store_true', help='skip Guest Agent query in --drift mode')
     ap.add_argument('--disk', help='filter target, e.g. vda; requires exactly one VM')
     ap.add_argument('--watch', type=int, metavar='SECONDS')

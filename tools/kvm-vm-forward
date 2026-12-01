@@ -965,7 +965,44 @@ def inspect_vm_domain(vm_name: str) -> Optional[VMDomainInfo]:
     return VMDomainInfo(name=vm_name, state=state, nat_interfaces=nat_ifaces)
 
 
-def load_kvm_vm_definition(vm_name: str) -> Optional[Dict[str, Any]]:
+def native_nat_definition(vm_name, network=None, mac=None):
+    """Resolve active native records, never silently fall back on bad policy."""
+    validate_vm_name(vm_name)
+    path = state_dir() / (vm_name + '.json')
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('Invalid state file')
+        state = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(state, dict):
+            raise ValueError('Invalid state')
+        if state.get('version') == 1:
+            return None
+        if state.get('version') != 2:
+            raise ValueError('Unknown state version')
+        import importlib.util
+        import importlib.machinery
+        here = Path(__file__).resolve().parent
+        core_path = Path(os.environ.get('KVM_VM_CORE', str(here / 'kvm-vm')))
+        if not core_path.is_file() and here.name == 'tools' and 'KVM_VM_CORE' not in os.environ:
+            core_path = here.parent / 'kvm-vm'
+        if not core_path.is_absolute() or not core_path.is_file():
+            raise ValueError('Missing kvm-vm core')
+        loader = importlib.machinery.SourceFileLoader('kvm_vm_native_nat', str(core_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        core = importlib.util.module_from_spec(spec)
+        loader.exec_module(core)
+        return core.companion_nat_policy(vm_name, network, mac)
+    except Exception as exc:
+        # Never include policy contents or YAML parser excerpts in errors.
+        raise ForwardError(f"Cannot verify native NAT policy for '{vm_name}'; check cutover, identity, interface and recovery state") from exc
+
+
+def load_kvm_vm_definition(vm_name: str, network=None, mac=None) -> Optional[Dict[str, Any]]:
+    native = native_nat_definition(vm_name, network, mac)
+    if native is not None:
+        return native
     path = def_dir() / f"{vm_name}.yaml"
     if not path.is_file():
         return None
@@ -1004,7 +1041,7 @@ def resolve_and_validate_guest_ip(
     explicit_addr = parse_ipv4_address(explicit_guest_ip, field_name="guest_ip") if explicit_guest_ip else None
     reserved_addr = net.dhcp_hosts.get(vm_mac) if vm_mac else None
 
-    kvm_def = load_kvm_vm_definition(vm_info.name)
+    kvm_def = load_kvm_vm_definition(vm_info.name, net.name, vm_mac)
     def_method: Optional[str] = None
     def_static_addr: Optional[ipaddress.IPv4Address] = None
     if kvm_def and isinstance(kvm_def.get("network"), dict):
@@ -1019,6 +1056,10 @@ def resolve_and_validate_guest_ip(
                         CheckItem("guest_ip", "FAIL", f"Invalid static address in kvm-vm definition: {ipv4_cfg['address']}")
                     )
                     return None, items
+
+    if kvm_def and kvm_def.get('vm', {}).get('uuid') and def_method == 'disabled':
+        items.append(CheckItem('guest_ip', 'FAIL', 'Native provisioning disables IPv4'))
+        return None, items
 
     resolved: Optional[ipaddress.IPv4Address] = None
     source_desc = ""

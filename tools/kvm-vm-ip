@@ -237,7 +237,7 @@ def install_seed(name, directory, target_dev, stage, running):
 
 def observe(name, cfg):
     try:
-        result = agent(name, cfg['network']['mac']) if core.domain_state(name) == 'running' else None
+        result = agent(cfg['vm'].get('uuid', name), cfg['network']['mac']) if core.domain_state(name) == 'running' else None
     except (Error, OSError, ValueError, subprocess.SubprocessError):
         result = None
     rows = {}
@@ -253,7 +253,7 @@ def observe(name, cfg):
 
 
 def report(args):
-    names = [args.name] if getattr(args, 'name', None) else sorted(p.stem for p in core.DEF_DIR.glob('*.yaml'))
+    names = [args.name] if getattr(args, 'name', None) else sorted({p.stem for p in core.DEF_DIR.glob('*.yaml')} | {p.stem for p in core.STATE_DIR.glob('*.json')})
     results = []
     for name in names:
         if not getattr(args, 'name', None):
@@ -262,7 +262,10 @@ def report(args):
             state = core.load_state(name)
             if not isinstance(state, dict) or state.get('managed_by') != 'kvm-vm':
                 continue
-            raw = core.yaml_load(core.DEF_DIR / (name + '.yaml'))
+            if state.get('version') == 2:
+                raw = {'network': core.native_inventory_network(name, state)}
+            else:
+                raw = core.yaml_load(core.DEF_DIR / (name + '.yaml'))
             if raw.get('network', {}).get('mode') not in ('bridge', 'macvtap'):
                 continue
         _, cfg = target(name)
@@ -286,6 +289,7 @@ def change(args):
         raise Error("IP maintenance requires a local QEMU connection")
     path, cfg = target(name)
     desired, changes = desired_definition(cfg, args)
+    selector = cfg['vm'].get('uuid', name)
     state = core.domain_state(name)
     if state not in ('running', 'shut off'):
         raise Error(f'Unsupported domain state: {state}')
@@ -294,7 +298,13 @@ def change(args):
         raise Error('Guest must be running, or use --config-only')
     roots = [xml(name, True)] + ([xml(name)] if running else [])
     for root in roots:
+        if cfg['vm'].get('uuid') and root.findtext('uuid') != cfg['vm']['uuid']:
+            raise Error('Native domain identity changed')
         validate_nic(root, cfg['network'])
+    if cfg['vm'].get('uuid'):
+        policy = core.read_provisioning(name)
+        policy['network'] = {k: desired['network'][k] for k in ('ipv4', 'ipv6')}
+        core.validate_provisioning(policy)
     core.check_recovery_metadata(name)
     core.check_disk_jobs(name)
     # Validate the entire effective network without applying environment overrides.
@@ -307,7 +317,7 @@ def change(args):
     core.check_local_ip_conflicts(desired)
     seed_info = None if args.no_seed_update else prepare_seed(name, desired, roots)
     if not args.config_only:
-        preview = agent(name, cfg['network']['mac'], changes)
+        preview = agent(selector, cfg['network']['mac'], changes)
         print('Guest backend:', preview['backend'])
         print('Observed addresses:', ', '.join(preview['addresses']) or '(none)')
         print('Warning: applying network settings may interrupt connections, including the other IP family.')
@@ -322,17 +332,24 @@ def change(args):
     if not args.yes:
         if not sys.stdin.isatty() or input(f'Change IP configuration of {name}? [y/N] ').strip().lower() not in ('y', 'yes'):
             raise Error('Cancelled; use --yes for non-interactive operation')
+    if cfg['vm'].get('uuid'):
+        if target(name) != (path, cfg) or core.domain_state(name) != state:
+            raise Error('Native policy, identity or domain state changed before IP update')
+        for root in [xml(name, True)] + ([xml(name)] if running else []):
+            if root.findtext('uuid') != selector:
+                raise Error('Native domain identity changed')
+            validate_nic(root, cfg['network'])
     stage = stage_seed(seed_info[0], desired) if seed_info else None
     try:
         if not args.config_only:
-            result = agent(name, cfg['network']['mac'], changes, apply=True)
+            result = agent(selector, cfg['network']['mac'], changes, apply=True)
             print("Guest verified:", ", ".join(result["addresses"]))
             if result.get("backup"):
                 print("Guest backup:", result["backup"])
-        core.save_effective_definition(path, desired)
-        print('Saved definition:', path)
+        core.save_network_policy(path, cfg, desired)
+        print('Saved provisioning:' if cfg['vm'].get('uuid') else 'Saved definition:', path)
         if stage:
-            install_seed(name, *seed_info, stage, running)
+            install_seed(selector, *seed_info, stage, running)
             print('Cloud-init seed updated; instance ID unchanged')
     except BaseException:
         print('ERROR: Operation may be partially applied. Inspect guest, YAML and seed; retry intended settings or use --config-only after verifying the guest. No automatic reboot.', file=sys.stderr)

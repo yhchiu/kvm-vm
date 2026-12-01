@@ -1469,6 +1469,33 @@ def check_local_ip_conflicts(
         existing_domains = {x.strip() for x in all_proc.stdout.splitlines() if x.strip()} if all_proc.returncode == 0 else set()
     except (OSError, subprocess.TimeoutExpired):
         existing_domains = set()
+        all_proc = None
+    if NATIVE_CUTOVER_ENABLED and (all_proc is None or all_proc.returncode != 0):
+        raise KVMError("Cannot enumerate domains for native IP conflict check")
+
+    # Native records are authoritative by state version, never by the presence
+    # of a staged policy or a leftover legacy YAML. Inspect shut-off domains too.
+    native_names = set()
+    for other_name in sorted(existing_domains - self_names):
+        if not NAME_RE.fullmatch(other_name):
+            continue
+        state_path = STATE_DIR / f"{other_name}.json"
+        if not state_path.exists() and not state_path.is_symlink():
+            continue
+        other_state = load_state(other_name)
+        if not isinstance(other_state, dict) or other_state.get("version") != 2:
+            continue
+        native_names.add(other_name)
+        try:
+            other_net = native_inventory_network(other_name, other_state)
+        except (KVMError, OSError, ValueError, yaml.YAMLError) as exc:
+            raise KVMError(f"Cannot verify native IP inventory for {other_name}; resolve before allocating IP") from exc
+        if target_attach and network_attachment_key(other_net) != target_attach:
+            continue
+        for other_ip in configured_static_ips(other_net):
+            if other_ip in target_set:
+                reported_vm_ips.add((other_name, str(other_ip)))
+                conflicts.append(f"Static IP {other_ip} conflicts with existing VM '{other_name}' (provisioning on {attach_desc})")
 
     if DEF_DIR.is_dir():
         for path in sorted(DEF_DIR.glob("*.yaml")):
@@ -1482,7 +1509,7 @@ def check_local_ip_conflicts(
                 continue
             other_vm = other_cfg.get("vm")
             other_name = str(other_vm.get("name")) if isinstance(other_vm, dict) and other_vm.get("name") else path.stem
-            if other_name in self_names:
+            if other_name in self_names or other_name in native_names or path.stem in native_names:
                 continue
             # Ignore stale leftover definitions whose libvirt domain was deleted.
             if other_name not in existing_domains:
@@ -2681,7 +2708,8 @@ def native_operation_config(name: str, state: Dict[str, Any], policy: Dict[str, 
     kind = nic.get("type")
     attachment = {"bridge": ("bridge", "bridge"), "direct": ("macvtap", "dev"),
                   "network": ("nat", "network")}.get(kind)
-    if not attachment or source is None or mac is None or not source.get(attachment[1]):
+    if (not attachment or source is None or mac is None or not MAC_RE.fullmatch(mac.get("address", ""))
+            or not source.get(attachment[1])):
         raise KVMError(f"Unsupported native NIC attachment for {name}")
     if kind == "direct" and source.get("mode") != "bridge":
         raise KVMError("Only bridge-mode macvtap is supported by native provisioning")
@@ -2694,6 +2722,58 @@ def native_operation_config(name: str, state: Dict[str, Any], policy: Dict[str, 
             "network": {**copy.deepcopy(policy["network"]), "mode": mode,
                         key: source.get(attachment[1]), "mac": mac.get("address").lower()},
             "cloud_init": copy.deepcopy(policy["cloud_init"])}
+
+
+def native_inventory_network(name: str, state: Dict[str, Any]) -> Dict[str, Any]:
+    """Read native IP claims even for stopped guests or unresolved storage.
+
+    No cutover gate here: an accidentally activated record must not hide an IP.
+    Only identity and NIC binding are needed for a network inventory read.
+    """
+    if not trusted_template_path(STATE_DIR / f"{name}.json", directory=False):
+        raise KVMError("Missing native state")
+    state = validate_native_state(name, state)
+    root = read_domain_config(name)
+    if root.findtext("uuid") != state["uuid"]:
+        raise KVMError("Native domain UUID mismatch")
+    return native_operation_config(name, state, read_provisioning(name), root)["network"]
+
+
+def companion_nat_policy(name: str, network: Optional[str] = None,
+                         mac: Optional[str] = None) -> Dict[str, Any]:
+    """Native NAT consumers must not use a policy for a different NIC.
+
+    Keep the cutover and recovery guards even for NAT tools that only change
+    libvirt network or firewall state. Legacy/unmanaged handling stays local.
+    """
+    state, policy, root = native_lifecycle_context(name, load_state(name))
+    cfg = native_operation_config(name, state, policy, root)
+    net = cfg["network"]
+    if (net["mode"] != "nat" or not network or not mac or net["libvirt_network"] != network
+            or net["mac"] != mac.lower()):
+        raise KVMError("Selected NAT interface does not match the native primary NIC")
+    observed_state = domain_state(name)
+    if observed_state not in {"running", "shut off"}:
+        raise KVMError("Unsupported native NAT domain state")
+    if observed_state == "running":
+        live = read_domain_config(name, inactive=False)
+        if live.findtext("uuid") != state["uuid"] or native_operation_config(name, state, policy, live)["network"] != net:
+            raise KVMError("Live and persistent native NAT interfaces differ")
+    return cfg
+
+
+def save_network_policy(path: Path, original: Dict[str, Any], desired: Dict[str, Any]) -> None:
+    """Persist only the IP families for native records, never hardware."""
+    name = original["vm"]["name"]
+    if not original["vm"].get("uuid"):
+        save_effective_definition(path, desired)
+        return
+    state, policy, root = native_lifecycle_context(name, load_state(name))
+    current = native_operation_config(name, state, policy, root)
+    if (path != PROVISIONING_DIR / f"{name}.yaml" or current != original):
+        raise KVMError("Native policy or primary NIC changed during IP update")
+    policy["network"] = {key: copy.deepcopy(desired["network"][key]) for key in ("ipv4", "ipv6")}
+    save_effective_definition(path, validate_provisioning(policy))
 
 
 def save_lifecycle_policy(path: Path, cfg: Dict[str, Any], *, field: str) -> None:

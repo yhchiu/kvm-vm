@@ -396,15 +396,51 @@ def list_dhcp_leases(network_name: str) -> Dict[str, str]:
     return leases
 
 
-def load_kvm_vm_ipv4_config(vm_name: str) -> Tuple[Optional[str], Optional[str]]:
-    """Return (method, static_ipv4_without_prefix) from /etc/kvm-vm/definitions/<vm>.yaml."""
-    path = def_dir() / f"{vm_name}.yaml"
-    if not path.is_file():
-        return None, None
+def native_nat_definition(vm_name, network=None, mac=None):
+    """Resolve active native records, never silently fall back on bad policy."""
+    validate_vm_name(vm_name)
+    path = state_dir() / (vm_name + '.json')
+    if not path.exists() and not path.is_symlink():
+        return None
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
-        return None, None
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('Invalid state file')
+        state = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(state, dict):
+            raise ValueError('Invalid state')
+        if state.get('version') == 1:
+            return None
+        if state.get('version') != 2:
+            raise ValueError('Unknown state version')
+        import importlib.util
+        import importlib.machinery
+        here = Path(__file__).resolve().parent
+        core_path = Path(os.environ.get('KVM_VM_CORE', str(here / 'kvm-vm')))
+        if not core_path.is_file() and here.name == 'tools' and 'KVM_VM_CORE' not in os.environ:
+            core_path = here.parent / 'kvm-vm'
+        if not core_path.is_absolute() or not core_path.is_file():
+            raise ValueError('Missing kvm-vm core')
+        loader = importlib.machinery.SourceFileLoader('kvm_vm_native_nat', str(core_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        core = importlib.util.module_from_spec(spec)
+        loader.exec_module(core)
+        return core.companion_nat_policy(vm_name, network, mac)
+    except Exception as exc:
+        # Never include policy contents or YAML parser excerpts in errors.
+        raise NatIpError(f"Cannot verify native NAT policy for '{vm_name}'; check cutover, identity, interface and recovery state") from exc
+
+
+def load_kvm_vm_ipv4_config(vm_name: str, network=None, mac=None) -> Tuple[Optional[str], Optional[str]]:
+    """Return (method, static IPv4) from the authoritative saved policy."""
+    raw = native_nat_definition(vm_name, network, mac)
+    if raw is None:
+        path = def_dir() / f"{vm_name}.yaml"
+        if not path.is_file():
+            return None, None
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            return None, None
     if not isinstance(raw, dict):
         return None, None
     net_cfg = raw.get("network")
@@ -520,18 +556,18 @@ def cmd_pin(args: argparse.Namespace) -> int:
             )
 
         # Check kvm-vm definition compatibility
-        def_method, def_static_ip = load_kvm_vm_ipv4_config(vm_name)
+        def_method, def_static_ip = load_kvm_vm_ipv4_config(vm_name, net.name, vm_mac)
         warnings: List[str] = []
         if def_method == "disabled":
-            raise NatIpError(f"VM '{vm_name}' has IPv4 disabled in {def_dir() / (vm_name + '.yaml')}")
+            raise NatIpError(f"VM '{vm_name}' has IPv4 disabled in saved provisioning/definition")
         if def_method == "static":
             if def_static_ip and def_static_ip != str(target_ip):
                 raise NatIpError(
                     f"VM '{vm_name}' uses guest-side static IP {def_static_ip} in "
-                    f"{def_dir() / (vm_name + '.yaml')}; pinning DHCP reservation to {target_ip} would conflict."
+                    f"saved provisioning/definition; pinning DHCP reservation to {target_ip} would conflict."
                 )
             warnings.append(
-                f"VM '{vm_name}' uses guest-side static IP in {def_dir() / (vm_name + '.yaml')}; "
+                f"VM '{vm_name}' uses guest-side static IP in saved provisioning/definition; "
                 "DHCP reservation is redundant unless the guest is switched to DHCP."
             )
 
@@ -680,7 +716,7 @@ def cmd_unpin(args: argparse.Namespace) -> int:
 
         # Cross-tool protection: refuse unpinning while kvm-vm-forward has enabled rules for this VM.
         warnings: List[str] = []
-        def_method, _ = load_kvm_vm_ipv4_config(vm_name)
+        def_method, _ = load_kvm_vm_ipv4_config(vm_name, net.name, vm_mac if not orphan else None)
         forwards = load_forward_summaries()
         my_fwd = forwards.get(vm_name)
         if my_fwd and my_fwd.network == net.name and my_fwd.enabled and def_method != "static":
@@ -754,7 +790,7 @@ def _collect_network_rows(
                 continue
             seen_macs.add(mac)
             res = net.host_by_mac(mac) if mac else None
-            def_method, def_static = load_kvm_vm_ipv4_config(vm.name)
+            def_method, def_static = load_kvm_vm_ipv4_config(vm.name, net.name, mac)
             fwd_sum = forwards.get(vm.name)
             fwd_state = "-"
             if fwd_sum and fwd_sum.network == net.name:
@@ -859,7 +895,7 @@ def cmd_show(args: argparse.Namespace) -> int:
     res = net.host_by_mac(vm_mac)
     leases = list_dhcp_leases(net.name)
     live_lease = leases.get(vm_mac)
-    def_method, def_static = load_kvm_vm_ipv4_config(vm_name)
+    def_method, def_static = load_kvm_vm_ipv4_config(vm_name, net.name, vm_mac)
     forwards = load_forward_summaries()
     my_fwd = forwards.get(vm_name)
     fwd_info = (
@@ -960,7 +996,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         leases = list_dhcp_leases(net.name)
         if args.vm and vm_info is not None and vm_mac:
             res = net.host_by_mac(vm_mac)
-            def_method, def_static = load_kvm_vm_ipv4_config(vm_info.name)
+            def_method, def_static = load_kvm_vm_ipv4_config(vm_info.name, net.name, vm_mac)
             live_lease = leases.get(vm_mac)
             if res is not None:
                 items.append(CheckItem("ip_mode", "OK", f"Pinned via DHCP reservation to {res.ip}"))
@@ -1044,7 +1080,7 @@ def cmd_check(args: argparse.Namespace) -> int:
                     continue
                 macs = [m for n, m in v.nat_interfaces if n == net.name and m]
                 res = net.host_by_mac(macs[0]) if macs else None
-                def_method, def_static = load_kvm_vm_ipv4_config(fvm)
+                def_method, def_static = load_kvm_vm_ipv4_config(fvm, net.name, macs[0] if len(macs) == 1 else None)
                 fixed = str(res.ip) if res else (def_static if def_method == "static" else None)
                 if not fixed:
                     items.append(
