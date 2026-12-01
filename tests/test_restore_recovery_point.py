@@ -130,3 +130,18 @@ def test_legacy_restore_refuses_native_management_before_hypervisor(tmp_path, mo
     with pytest.raises(RuntimeError, match='Native management restore is not enabled'):
         restore.main()
     assert len(calls) == 1
+
+
+def test_legacy_restore_refuses_native_destination(tmp_path):
+    state = tmp_path / "state"
+    provisioning = tmp_path / "provisioning"
+    state.mkdir()
+    provisioning.mkdir()
+    restore.require_legacy_only_destination(state, provisioning)
+    (state / "native.json").write_text('{"version": 2}')
+    with pytest.raises(RuntimeError, match="legacy-only"):
+        restore.require_legacy_only_destination(state, provisioning)
+    (state / "native.json").write_text('{"version": 1}')
+    (provisioning / "native.yaml").write_text("version: 1\n")
+    with pytest.raises(RuntimeError, match="legacy-only"):
+        restore.require_legacy_only_destination(state, provisioning)

@@ -195,6 +195,21 @@ def check_destination_conflicts(name, management, definition_dir, *, allow_ip_co
     return []
 
 
+def require_legacy_only_destination(state_dir, provisioning_dir):
+    """The legacy acceptance writer does not implement mixed native inventory."""
+    if any(provisioning_dir.glob("*.yaml")):
+        raise RuntimeError("Legacy restore requires a legacy-only destination; native provisioning exists")
+    for path in state_dir.glob("*.json"):
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("Cannot establish legacy-only destination: " + str(path))
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("Cannot read destination state: " + str(path)) from exc
+        if not isinstance(record, dict) or record.get("version", 1) != 1:
+            raise RuntimeError("Legacy restore requires a legacy-only destination: " + str(path))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--set", required=True, type=Path, help="Transferred recovery-set directory")
@@ -254,6 +269,7 @@ def main():
         raise RuntimeError("Name conflict on destination: " + name)
     disk_dir, cloud_dir = Path("/var/lib/libvirt/images/vm"), Path("/var/lib/libvirt/images/cloud-init") / name
     definition_dir, state_dir = Path("/etc/kvm-vm/definitions"), Path("/var/lib/kvm-vm/state")
+    require_legacy_only_destination(state_dir, Path(os.environ.get("KVM_VM_PROVISIONING_DIR", "/etc/kvm-vm/provisioning")))
     disk, restored = disk_dir / (name + ".qcow2"), Path("/var/lib/libvirt/images/restored-" + name)
     for path in (disk, cloud_dir, restored, definition_dir / (name + ".yaml")):
         if path.exists():
