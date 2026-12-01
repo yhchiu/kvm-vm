@@ -2382,7 +2382,10 @@ def cleanup_unpublished_creation(name: str, disk: Path, owned: Dict[Path, os.sta
         report_failed_creation(name, disk)
 
 
-def check_new_artifacts(name: str, disk: Path) -> None:
+def check_new_artifacts(name: str, disk: Path, *, own_restore: bool = False) -> None:
+    if not own_restore and (list(disk.parent.glob(f".{name}-native-restore-*"))
+                            or list(CLOUD_DIR.glob(f".{name}-native-restore-cloud-*"))):
+        raise KVMError("Unresolved native restore staging exists; inspect before retrying")
     for path in (disk, disk.with_suffix(disk.suffix + ".tmp"), CLOUD_DIR / name, snapshot_dir(name), PROVISIONING_DIR / f"{name}.yaml"):
         if path.exists() or path.is_symlink():
             raise KVMError(f"Existing artifacts at {path}; inspect and recover them before retrying {name}")
@@ -2726,6 +2729,9 @@ def require_native_cutover() -> None:
 
 
 def check_native_reinstall_pending(name: str, state: Dict[str, Any]) -> None:
+    if (list(Path(state["disk"]).parent.glob(f".{name}-native-restore-*"))
+            or list(Path(state["cloud_dir"]).parent.glob(f".{name}-native-restore-cloud-*"))):
+        raise KVMError("Unresolved native restore staging exists; inspect recovery before retrying")
     if (list(Path(state["disk"]).parent.glob(f".{name}-native-reinstall-*"))
             or list(Path(state["cloud_dir"]).parent.glob(f".{name}-native-cloud-*"))):
         raise KVMError("Unresolved native reinstall staging exists; inspect recovery before retrying")
@@ -3542,6 +3548,85 @@ def sync_native_path(path: Path) -> None:
         os.close(fd)
 
 
+def native_os_change_plan(state: Dict[str, Any], old: Dict[str, Any], new: Dict[str, Any], root: ET.Element) -> Optional[str]:
+    """Initial cross-OS profile: built-in Linux images, x86-64 q35 BIOS/virtio.
+
+    This is a conservative configuration preflight, not proof an image boots.
+    Do not silently use a fallback osinfo ID for a different OS.
+    """
+    if old["image"] == new["image"]:
+        return None
+    image = new["image"]
+    distro = image.get("distro")
+    if (old["image"].get("distro") not in DISTROS or distro not in DISTROS
+            or image.get("path") or image.get("url") or image.get("sha256")
+            or image.get("os_variant") not in {None, distro}):
+        raise KVMError("Native OS change requires a built-in Linux image and matching OS variant")
+    os_type = root.find("./os/type")
+    if (os_type is None or os_type.text != "hvm" or os_type.get("arch") != "x86_64"
+            or not (os_type.get("machine") == "q35" or os_type.get("machine", "").startswith("pc-q35-"))
+            or root.get("type") != "kvm" or root.find("os").get("firmware") not in {None, "bios"}):
+        raise KVMError("Native OS change requires the x86-64 q35 BIOS profile")
+    if any(root.find(path) is not None for path in ("./os/loader", "./os/nvram", "./os/kernel", "./os/initrd",
+                                                    "./os/dtb", "./devices/tpm", "./devices/hostdev", "./devices/filesystem")):
+        raise KVMError("Native OS change cannot verify custom firmware or host devices")
+    system = [dev for dev in root.findall("./devices/disk[@device='disk']")
+              if dev.find("source") is not None and dev.find("source").get("file") == state["disk"]]
+    if (len(system) != 1 or system[0].find("target") is None or system[0].find("target").get("bus") != "virtio"
+            or len(root.findall("./devices/interface")) != 1):
+        raise KVMError("Native OS change requires a virtio system disk and a single NIC")
+    nic = native_primary_nic(root, state["primary_nic"])
+    if nic.find("model") is None or nic.find("model").get("type") != "virtio":
+        raise KVMError("Native OS change requires a virtio NIC")
+    # Never replace unexpected content in the existing libosinfo namespace.
+    previous = root.find(f"./metadata/{LIBOSINFO_NS}libosinfo")
+    if previous is not None and (previous.attrib or len(previous) != 1 or previous[0].tag != f"{LIBOSINFO_NS}os"
+                                 or set(previous[0].attrib) != {"id"} or len(previous[0])):
+        raise KVMError("Unexpected existing libosinfo metadata")
+    require_commands(["osinfo-query"])
+    result = run(["osinfo-query", "os"], capture=True)
+    ids = [cols[-1] for line in result.stdout.splitlines() if len(cols := [c.strip() for c in line.split("|")]) > 1
+           and cols[0] == distro and cols[-1].startswith(("http://", "https://"))]
+    if len(ids) != 1:
+        raise KVMError(f"Destination osinfo-db lacks an exact OS ID for {distro}")
+    return ids[0]
+
+
+def native_os_xml_without_info(root: ET.Element) -> bytes:
+    """Compare all other XML content, ignoring formatting and the one owned subtree."""
+    root = copy.deepcopy(root)
+    metadata = root.find("metadata")
+    if metadata is not None:
+        info = metadata.find(f"{LIBOSINFO_NS}libosinfo")
+        if info is not None:
+            metadata.remove(info)
+        if not len(metadata) and not metadata.attrib and not (metadata.text or "").strip():
+            root.remove(metadata)
+    for item in root.iter():
+        if item.text is not None and not item.text.strip():
+            item.text = None
+        if item.tail is not None and not item.tail.strip():
+            item.tail = None
+        attrs = sorted(item.attrib.items())
+        item.attrib.clear(); item.attrib.update(attrs)
+    return ET.tostring(root)
+
+
+def update_native_os_info(name: str, state: Dict[str, Any], original: ET.Element, full_id: str) -> ET.Element:
+    # virsh supplies the namespace prefix via --key. Only update libosinfo,
+    # never redefine the full domain or alter unrelated metadata.
+    metadata = ET.Element("libosinfo", {"xmlns": LIBOSINFO_NS[1:-1]})
+    ET.SubElement(metadata, "os", {"id": full_id})
+    run(["virsh", "-c", LIBVIRT_URI, "metadata", state["uuid"], "--config", "--uri", LIBOSINFO_NS[1:-1],
+         "--key", "libosinfo", "--set", ET.tostring(metadata, encoding="unicode")])
+    updated = read_domain_config(name)
+    info = updated.find(f"./metadata/{LIBOSINFO_NS}libosinfo/{LIBOSINFO_NS}os")
+    if (info is None or info.get("id") != full_id
+            or native_os_xml_without_info(updated) != native_os_xml_without_info(original)):
+        raise KVMError("Native OS metadata verification failed; other persistent XML may have changed")
+    return updated
+
+
 def native_reinstall(args: argparse.Namespace, state: Dict[str, Any]) -> int:
     """Phase 3 implementation. Native activation remains gated until cutover."""
     require_native_cutover()
@@ -3558,14 +3643,10 @@ def native_reinstall(args: argparse.Namespace, state: Dict[str, Any]) -> int:
     image = cfg["storage"]["image"]
     if not any(image.get(key) for key in ("distro", "url", "path")):
         raise KVMError("Native reinstall requires a configured base image")
-    # Do not claim that a new OS is compatible with an arbitrary existing
-    # firmware/device layout or leave stale libosinfo metadata. Cross-image
-    # selection needs an explicit compatibility contract before cutover.
     policy = copy.deepcopy(old_policy)
     policy["image"] = {**image, **({"os_variant": cfg["vm"]["os_variant"]} if cfg["vm"]["os_variant"] else {})}
     policy = validate_provisioning(policy)
-    if policy["image"] != old_policy["image"]:
-        raise KVMError("Changing native OS image/variant is not enabled pending compatibility validation; same-policy reinstall only")
+    os_id = native_os_change_plan(state, old_policy, policy, root)
     validate_network_attachment(cfg["network"])
     if args.allow_ip_conflict and autostart:
         raise KVMError("Cannot stage a conflicting IP with autostart enabled")
@@ -3579,7 +3660,7 @@ def native_reinstall(args: argparse.Namespace, state: Dict[str, Any]) -> int:
         if type(size) is not int or not 0 < size <= capacity:
             raise KVMError("Base image does not fit the existing virtual disk")
     if args.dry_run:
-        print(f"dry-run: native reinstall {name}; UUID={state['uuid']}; disk={capacity} bytes; persistent XML preserved")
+        print(f"dry-run: native reinstall {name}; UUID={state['uuid']}; disk={capacity} bytes; persistent XML preserved except selected libosinfo metadata; OS change={bool(os_id)}")
         return 0
     confirm_reinstall(name, args.yes)
     base = acquire_base_image(cfg, args.refresh_image)
@@ -3669,9 +3750,12 @@ def native_reinstall(args: argparse.Namespace, state: Dict[str, Any]) -> int:
         restore_selinux([disk, cloud, Path(state["seed"])])
         updated = {**state, "instance_id": instance_id, "source": {"type": "base-image", "path": str(base)}}
         replace_record_bytes(state_path, (json.dumps(validate_native_state(name, updated), indent=2) + "\n").encode())
-        # Image policy is unchanged for this batch; do not rewrite its YAML.
+        expected_xml = original_xml
+        if os_id is not None:
+            expected_xml = ET.tostring(update_native_os_info(name, state, root, os_id))
+            replace_record_bytes(policy_path, native_policy_bytes(policy))
         verified, verified_policy, verified_root = native_lifecycle_context(name, load_state(name), own_reinstall=True)
-        if (verified != updated or verified_policy != policy or ET.tostring(verified_root) != original_xml
+        if (verified != updated or verified_policy != policy or ET.tostring(verified_root) != expected_xml
                 or native_system_capacity(name, verified, verified_root, shared=False) != capacity):
             raise KVMError("Native reinstall verification failed before boot")
         if autostart:
@@ -3699,7 +3783,7 @@ def native_reinstall(args: argparse.Namespace, state: Dict[str, Any]) -> int:
                         log.error("Could not remove native staging %s: %s; inspect before manual cleanup", path, exc)
                         if completed:
                             raise KVMError("Native replacement committed but staging cleanup failed") from exc
-    print(f"Reinstalled VM: {name} (UUID and persistent XML preserved)")
+    print(f"Reinstalled VM: {name} (UUID and persistent hardware preserved; OS metadata updated={bool(os_id)})")
     return 0
 
 
@@ -4583,6 +4667,7 @@ def plan_native_management_restore(name: str, directory: Path, disk: Path, cloud
     if (os_type is None or os_type.get("arch") != "x86_64" or os_type.text != "hvm"
             or not (os_type.get("machine", "") == "q35" or os_type.get("machine", "").startswith("pc-q35-"))
             or not (machine == "q35" or machine.startswith("pc-q35-"))
+            or root.find("os").get("firmware") not in {None, "bios"}
             or emu is None or not Path(emulator).is_absolute()):
         raise KVMError("Restore mapping requires a compatible x86-64 q35 BIOS profile")
     if any(root.find(path) is not None for path in ("./os/loader", "./os/nvram", "./os/kernel", "./os/initrd",
@@ -4607,6 +4692,13 @@ def plan_native_management_restore(name: str, directory: Path, disk: Path, cloud
             source.set("file", str(cloud / "seed.img"))
         else:
             raise KVMError("Unexpected disk or seed in native restore")
+    if any(el.tag.startswith("{http://libvirt.org/schemas/domain/qemu/") for el in root.iter()):
+        raise KVMError("Custom QEMU extensions are outside the native restore profile")
+    if any(el.find("source") is not None and el.find("source").get("path")
+           for tag in ("serial", "console", "channel") for el in root.findall(f"./devices/{tag}")):
+        # Standard libvirt-managed QGA socket is generated automatically on define;
+        # do not import arbitrary host-specific paths. Refuse rather than guess.
+        raise KVMError("Host-specific character device path in native restore")
     os_type.set("machine", machine)
     emu.text = emulator
     state.update(disk=str(disk), cloud_dir=str(cloud), seed=str(cloud / "seed.img"))
@@ -4682,6 +4774,210 @@ def cmd_backup_check_management(args: argparse.Namespace) -> int:
     """Verify the native bundle independently of the source libvirt host."""
     state, _, _ = read_native_management(Path(args.directory).absolute(), args.name)
     print(f"Native management bundle verified: {args.name} UUID={state['uuid']}; disk backup and destination not verified")
+    return 0
+
+
+def native_restore_destination(name: str, state: Dict[str, Any], policy: Dict[str, Any], root: ET.Element,
+                               *, allow_ip_conflict: bool, own_staging: bool = False) -> None:
+    """Reject collisions before writing any destination VM artifact."""
+    validate_native_directories()
+    disk = Path(state["disk"])
+    check_new_artifacts(name, disk, own_restore=own_staging)
+    for path in (STATE_DIR / f"{name}.json", DEF_DIR / f"{name}.yaml", migration_stage_path(name)):
+        if path.exists() or path.is_symlink():
+            raise KVMError(f"Destination record already exists: {path}")
+    if not own_staging:
+        check_native_reinstall_pending(name, state)
+    cfg = native_operation_config(name, state, policy, root)
+    mac = cfg["network"]["mac"]
+    names = output(["virsh", "-c", LIBVIRT_URI, "list", "--all", "--name"]).splitlines()
+    for other in filter(None, (line.strip() for line in names)):
+        if other == name:
+            raise KVMError(f"Destination name conflict: {name}")
+        for inactive in (True, False):
+            other_root = read_domain_config(other, inactive=inactive)
+            if other_root.findtext("uuid") == state["uuid"]:
+                raise KVMError("Destination UUID conflict")
+            if any(item.get("address", "").lower() == mac for item in other_root.findall("./devices/interface/mac")):
+                raise KVMError(f"Destination MAC conflict: {other}")
+            if any(item.get("file") in {state["disk"], state["seed"]} for item in other_root.findall("./devices/disk/source")):
+                raise KVMError(f"Destination storage is already referenced by {other}")
+    validate_network_attachment(cfg["network"])
+    resolve_ssh_keys(policy["cloud_init"]["ssh_authorized_keys"], PROVISIONING_DIR)
+    image_path = policy["image"].get("path")
+    if image_path and not trusted_template_path(Path(image_path), directory=False):
+        raise KVMError("Destination local base image policy needs an accessible image")
+    check_local_ip_conflicts(cfg, no_start=True, allow_conflict=allow_ip_conflict)
+
+
+def native_restore_point(recovery: Path, name: str, point: Optional[int]):
+    """Validate the transferred set and selected point before disk reconstruction.
+
+    The set must come from trusted storage and be quiescent. Its checksum list
+    detects corruption, not authenticity or a dishonest recovery-point pairing.
+    """
+    if not NAME_RE.fullmatch(name) or (point is not None and point < 0):
+        raise KVMError("Invalid restore name or recovery point")
+    if not trusted_template_path(recovery, directory=True):
+        raise KVMError("Missing trusted recovery set")
+    for item in recovery.rglob("*"):
+        if not trusted_template_path(item, directory=item.is_dir()):
+            raise KVMError(f"Unsafe recovery set entry: {item}")
+    sums = recovery / "SHA256SUMS"
+    if not trusted_template_path(sums, directory=False):
+        raise KVMError("Missing sealed recovery checksum list")
+    # The source harness writes sha256sum's ordinary, relative-path format.
+    # Refuse external paths, duplicate entries and unsealed files.
+    entries = set()
+    for line in sums.read_text().splitlines():
+        match = re.fullmatch(r"[0-9a-fA-F]{64} [ *](.+)", line)
+        if not match:
+            raise KVMError("Unsupported recovery checksum entry")
+        relative = Path(match.group(1))
+        if relative.is_absolute() or ".." in relative.parts or relative in entries:
+            raise KVMError("Unsafe or duplicate recovery checksum path")
+        entries.add(relative)
+    expected = {item.relative_to(recovery) for item in recovery.rglob("*") if item.is_file() and item != sums}
+    if entries != expected:
+        raise KVMError("Recovery checksum list does not cover the exact set")
+    # The run wrapper has no cwd argument; use absolute filenames from the
+    # validated list and hash incrementally (large backup streams are normal).
+    for line in sums.read_text().splitlines():
+        digest, filename = line[:64], line[66:]
+        calculated = hashlib.sha256()
+        with (recovery / filename).open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                calculated.update(chunk)
+        if calculated.hexdigest() != digest.lower():
+            raise KVMError(f"Recovery checksum mismatch: {filename}")
+    management = recovery / "management" if point is None else recovery / "points" / str(point) / "management"
+    backup = recovery / "backup"
+    until = None if point is None else f"virtnbdbackup.{point}"
+    try:
+        selected = check_backup_chain(backup, until)
+    except BackupChainError as exc:
+        raise KVMError(f"Incomplete native backup: {exc}") from exc
+    if point is None and len(selected) != 1:
+        raise KVMError("Full-only restore requires exactly one checkpoint; select a point explicitly")
+    state, _, root = read_native_management(management, name)
+    try:
+        captured = ET.parse(backup / f"vmconfig.{selected[-1]}.xml").getroot()
+    except ET.ParseError as exc:
+        raise KVMError("Invalid backup domain XML") from exc
+    if captured.findtext("uuid") != state["uuid"] or captured.findtext("name") != name:
+        raise KVMError("Selected backup domain identity does not match management bundle")
+    disk_sources = captured.findall("./devices/disk[@device='disk']/source")
+    if len(disk_sources) != 1 or disk_sources[0].get("file") != state["disk"]:
+        raise KVMError("Selected backup system disk does not match management bundle")
+    disk_target = root.find("./devices/disk[@device='disk']/target")
+    targets = captured.findall("./devices/disk[@device='disk']/target")
+    if (disk_target is None or len(targets) != 1 or targets[0].get("dev") != disk_target.get("dev")
+            or not disk_target.get("dev") or {p.name for p in backup.glob("*.full.data")} != {disk_target.get("dev") + ".full.data"}):
+        raise KVMError("Selected backup disk target does not match management bundle")
+    return management, backup, until
+
+
+@lifecycle_exclusive
+def cmd_backup_restore_native(args: argparse.Namespace) -> int:
+    """Restore a sealed native set on a destination host; leave VM shut off."""
+    require_native_cutover()
+    require_commands(["virsh", "qemu-img", "virtnbdrestore"])
+    name = args.name
+    recovery = Path(args.directory).absolute()
+    management, backup, until = native_restore_point(recovery, name, args.point)
+    disk, cloud = VM_DIR / f"{name}.qcow2", CLOUD_DIR / name
+    state, policy, root = plan_native_management_restore(name, management, disk, cloud,
+                                                          machine=args.machine, emulator=args.emulator)
+    native_restore_destination(name, state, policy, root, allow_ip_conflict=args.allow_ip_conflict)
+    if args.dry_run:
+        print(f"Native restore preflight: {name} UUID={state['uuid']}; disk not reconstructed, bootability unverified")
+        return 0
+    if not args.yes:
+        if input(f"Restore {name} on this host, leaving it shut off? [y/N] ").strip().lower() not in {"y", "yes"}:
+            raise KVMError("Restore cancelled")
+    ensure_dirs()
+    for parent in (VM_DIR, CLOUD_DIR, STATE_DIR):
+        if not trusted_template_path(parent, directory=True):
+            raise KVMError(f"Unsafe restore destination directory: {parent}")
+    stage = Path(tempfile.mkdtemp(prefix=f".{name}-native-restore-", dir=VM_DIR))
+    cloud_stage = None
+    committed = False
+    publication_started = False
+    try:
+        restored = stage / "restored"
+        run(["virtnbdrestore", "-i", str(backup), "-o", "verify"])
+        run(["virtnbdrestore", "-i", str(backup), "-o", str(restored)] + (["--until", until] if until else []))
+        if not trusted_template_path(restored, directory=True):
+            raise KVMError("Missing reconstructed disk directory")
+        disks = list(restored.glob("*.qcow2"))
+        if len(disks) != 1 or not trusted_template_path(disks[0], directory=False):
+            raise KVMError("Expected exactly one trusted reconstructed QCOW2 disk")
+        info = qemu_img_info(disks[0])
+        if (info.get("format") != "qcow2" or info.get("backing-filename") or info.get("encrypted")
+                or info.get("format-specific", {}).get("data", {}).get("data-file")
+                or type(info.get("virtual-size")) is not int or info["virtual-size"] <= 0):
+            raise KVMError("Restored disk is not a standalone QCOW2")
+        run(["qemu-img", "check", str(disks[0])])
+        cloud_stage = Path(tempfile.mkdtemp(prefix=f".{name}-native-restore-cloud-", dir=CLOUD_DIR))
+        prepared_cloud = cloud_stage / "cloud"
+        shutil.copytree(management / "cloud", prepared_cloud)
+        prepared_cloud.chmod(0o755)
+        (prepared_cloud / "seed.img").chmod(0o600)
+        disks[0].chmod(0o600)
+        for item in prepared_cloud.rglob("*"):
+            if item.is_file():
+                sync_native_path(item)
+        sync_native_path(prepared_cloud)
+        sync_native_path(disks[0])
+        # Revalidate the management source and local collisions after the long restore.
+        current = plan_native_management_restore(name, management, disk, cloud, machine=args.machine, emulator=args.emulator)
+        if current[:2] != (state, policy) or ET.tostring(current[2]) != ET.tostring(root):
+            raise KVMError("Restore management inputs changed during reconstruction")
+        if any((prepared_cloud / p.relative_to(management / "cloud")).read_bytes() != p.read_bytes()
+               for p in (management / "cloud").rglob("*") if p.is_file()):
+            raise KVMError("Restore cloud artifacts changed during reconstruction")
+        native_restore_destination(name, state, policy, root, allow_ip_conflict=args.allow_ip_conflict, own_staging=True)
+        (stage / "domain.xml").write_bytes(ET.tostring(root))
+        (stage / "state.json").write_bytes(native_state_bytes(state))
+        (stage / "provisioning.yaml").write_bytes(native_policy_bytes(policy))
+        (stage / "RECOVERY.txt").write_text(f"Restore {name} UUID={state['uuid']}\nDisk: {disk}\nCloud: {cloud}\n"
+                                           f"Cloud stage: {cloud_stage}\nDo not start or retry until reconciled.\n")
+        for path in stage.iterdir():
+            if path.is_file():
+                path.chmod(0o600)
+                sync_native_path(path)
+        sync_native_path(stage)
+        sync_native_path(stage.parent)
+        publication_started = True
+        # Hard link refuses an existing destination and retains the staged inode.
+        os.link(disks[0], disk)
+        sync_native_path(disk.parent)
+        if cloud.exists() or cloud.is_symlink():
+            raise KVMError("Restore cloud destination appeared")
+        os.rename(prepared_cloud, cloud)
+        sync_native_path(cloud.parent)
+        restore_selinux([disk, cloud, Path(state["seed"])])
+        run(["virsh", "-c", LIBVIRT_URI, "define", str(stage / "domain.xml"), "--validate"])
+        defined = read_domain_config(name)
+        verify_native_resources(name, state, defined)
+        if domain_state(name).lower() not in {"shut off", "shutoff"}:
+            raise KVMError("Restored domain is not shut off")
+        run(["virsh", "-c", LIBVIRT_URI, "autostart", state["uuid"], "--disable"])
+        if dominfo_map(name).get("Autostart", "").lower() not in {"disable", "no"}:
+            raise KVMError("Cannot verify restored autostart disabled")
+        publish_native_record(PROVISIONING_DIR / f"{name}.yaml", native_policy_bytes(policy))
+        publish_native_record(STATE_DIR / f"{name}.json", native_state_bytes(state))
+        if load_state(name) != state or read_provisioning(name) != policy:
+            raise KVMError("Restored records did not verify")
+        committed = True
+    finally:
+        if committed or not publication_started:
+            for path in (stage, cloud_stage):
+                if path is not None:
+                    shutil.rmtree(path)
+        else:
+            log.error("Native restore incomplete; do not start or retry. Inspect %s and %s", stage, cloud_stage)
+    print(f"Native restore defined: {name}; autostart disabled and VM shut off. Verify networking before boot.")
     return 0
 
 
@@ -6314,6 +6610,18 @@ def build_parser() -> argparse.ArgumentParser:
         b.add_argument("name")
         b.add_argument("directory")
         b.set_defaults(func=cmd_backup_capture_management)
+        b = bsp.add_parser("restore-native", help="Restore a sealed native set; leave the domain shut off")
+        b.add_argument("name")
+        b.add_argument("directory", help="Transferred recovery set")
+        group = b.add_mutually_exclusive_group(required=True)
+        group.add_argument("--single", action="store_true")
+        group.add_argument("--point", type=int)
+        b.add_argument("--machine", required=True)
+        b.add_argument("--emulator", required=True)
+        b.add_argument("--allow-ip-conflict", action="store_true", help="Allow offline pre-staging only")
+        b.add_argument("--dry-run", action="store_true")
+        b.add_argument("--yes", action="store_true")
+        b.set_defaults(func=cmd_backup_restore_native)
 
     q = sp.add_parser("reset-password", help="Generate and reset the managed guest user's password through QGA")
     q.add_argument("name", help="Managed running VM name")

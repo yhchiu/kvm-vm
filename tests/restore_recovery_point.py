@@ -202,6 +202,7 @@ def main():
     parser.add_argument("--name", required=True, help="Exact domain name recorded in the set")
     parser.add_argument("--point", type=int, help="Recovery point number (point-based sets)")
     parser.add_argument("--single", action="store_true", help="Full-only set with a top-level management directory")
+    parser.add_argument("--native", action="store_true", help="Use the gated v3 native restore writer")
     parser.add_argument("--no-start", action="store_true", help="Define the restored VM without starting it")
     parser.add_argument("--allow-ip-conflict", action="store_true",
                         help="Allow local static IP conflict when pre-staging (requires --no-start)")
@@ -230,13 +231,25 @@ def main():
         until = ["--until", "virtnbdbackup.%d" % args.point]
         config = json.loads((point_dir / "config.json").read_text())
     backup = recovery / "backup"
-    # The development preview can validate native management bundles, but the
-    # cross-host restore writer is still the legacy adapter. Never create a
-    # v1 state from a native bundle or partially restore its disk first.
     native_artifacts = (management / "management.json", management / "provisioning.yaml")
-    if any(path.exists() or path.is_symlink() for path in native_artifacts):
-        raise RuntimeError("Native management restore is not enabled in this development preview; "
-                           "use backup check-management for read-only validation")
+    is_native = any(path.exists() or path.is_symlink() for path in native_artifacts)
+    if is_native:
+        if not args.native:
+            raise RuntimeError("Native management restore is not enabled by default; use --native after v3 cutover")
+        machine, emulator = host_machine_and_emulator()
+        command = ["kvm-vm", "backup", "restore-native", name, str(recovery), "--machine", machine,
+                   "--emulator", emulator, "--yes"]
+        command += ["--single"] if args.single else ["--point", str(args.point)]
+        if args.allow_ip_conflict:
+            command.append("--allow-ip-conflict")
+        start = time.monotonic()
+        # The CLI owns the lock, validates the full set, and leaves it shut off.
+        run(*command, capture=False)
+        restore_seconds = time.monotonic() - start
+        defined = ET.fromstring(virsh("dumpxml", "--inactive", name))
+        return verify_restored_guest(args, management, expected_file, config, defined, restore_seconds, native=True)
+    if args.native:
+        raise RuntimeError("Legacy recovery set: restore as v1 and migrate separately")
     if virsh("domstate", name, check=False).strip() or Path("/var/lib/kvm-vm/state/%s.json" % name).exists():
         raise RuntimeError("Name conflict on destination: " + name)
     disk_dir, cloud_dir = Path("/var/lib/libvirt/images/vm"), Path("/var/lib/libvirt/images/cloud-init") / name
@@ -283,6 +296,11 @@ def main():
     (work / "domain.xml").write_text(xml, encoding="utf-8")
     virsh("define", str(work / "domain.xml"))
     defined = ET.fromstring(virsh("dumpxml", "--inactive", name))
+    return verify_restored_guest(args, management, expected_file, config, defined, restore_seconds, native=False)
+
+
+def verify_restored_guest(args, management, expected_file, config, defined, restore_seconds, *, native):
+    name, recovery = args.name, args.set
     if config is not None:
         assert int(defined.findtext("vcpu")) == config["vcpus"], "vCPU configuration of the chosen point"
         assert int(defined.findtext("memory")) // 1024 == config["memory_mib"], "memory of the chosen point"
@@ -310,7 +328,8 @@ def main():
     run("kvm-vm", "status", name, capture=False)
     listing = run("kvm-vm", "list", "--managed")
     assert re.search(r"^%s\s+running\s+yes" % re.escape(name), listing, re.M), listing
-    run("kvm-vm", "validate", str(definition_dir / (name + ".yaml")))
+    if not native:
+        run("kvm-vm", "validate", str(Path("/etc/kvm-vm/definitions") / (name + ".yaml")))
     print("RESTORE PASSED (domain left running): " + name, flush=True)
 
 

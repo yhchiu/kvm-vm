@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import time
 import uuid
-import xml.etree.ElementTree as ET
+import yaml
 
 from test_e2e import E2EHelper, build_vm_yaml
 from file_helpers import digest
@@ -22,6 +22,10 @@ from file_helpers import digest
 
 def run(*args):
     return subprocess.run(args, check=True, text=True, capture_output=True).stdout
+
+
+def yaml_policy(path):
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
 def main():
@@ -43,7 +47,7 @@ def main():
     for variable, folder in (("KVM_VM_DISK_DIR", "disks"),
                              ("KVM_VM_CLOUD_DIR", "cloud"),
                              ("KVM_VM_STATE_DIR", "state"),
-                             ("KVM_VM_DEF_DIR", "definitions")):
+                             ("KVM_VM_DEF_DIR", "definitions"), ("KVM_VM_PROVISIONING_DIR", "provisioning")):
         os.environ[variable] = str(root / folder)
     print("Retained test root: " + str(root), flush=True)
     print("Only source preparation; cross-host acceptance remains pending.", flush=True)
@@ -66,25 +70,13 @@ def main():
                         "sudo sha256sum /etc/ssh/ssh_host_*_key.pub; hostname")
     recovery = root / "recovery-set"
     management = recovery / "management"
-    management.mkdir(parents=True)
+    from prepare_incremental_backup import capture_management
+    state_path = root / "state" / (name + ".json")
+    state = json.loads(state_path.read_text())
+    xml = capture_management(name, state_path, state, management)
     expected = E2EHelper.ssh_exec(ip, key, identity_command)
     (management / "guest-expected.txt").write_text(expected + "\n", encoding="utf-8")
     (management / "guest-identity-command.txt").write_text(identity_command + "\n", encoding="utf-8")
-    state_path = root / "state" / (name + ".json")
-    state = json.loads(state_path.read_text())
-    xml = run("virsh", "dumpxml", name, "--inactive")
-    domain = ET.fromstring(xml)
-    if any(domain.find(path) is not None for path in ("os/loader", "os/nvram", "devices/tpm", "devices/hostdev")):
-        raise RuntimeError("Guest outside the initial BIOS-only validation profile")
-    disks = domain.findall("devices/disk[@device='disk']")
-    if len(disks) != 1 or disks[0].find("source").get("file") != state["disk"]:
-        raise RuntimeError("Unexpected disk topology")
-    (management / "domain.xml").write_text(xml, encoding="utf-8")
-    (management / "live.xml").write_text(run("virsh", "dumpxml", name), encoding="utf-8")
-    (management / "network.xml").write_text(run("virsh", "net-dumpxml", "default"), encoding="utf-8")
-    shutil.copy2(state_path, management / "state.json")
-    shutil.copy2(state["definition"], management / "effective.yaml")
-    shutil.copytree(state["cloud_dir"], management / "cloud")
     versions = {"virtnbdbackup": run("virtnbdbackup", "--version"),
                 "virtnbdrestore": run("virtnbdrestore", "--version"),
                 "libvirt": run("virsh", "version"),
@@ -108,7 +100,11 @@ def main():
     subprocess.run(["virtnbdrestore", "-i", str(recovery / "backup"), "-o", "verify"], check=True)
     assert xml == run("virsh", "dumpxml", name, "--inactive")
     assert state_path.read_bytes() == (management / "state.json").read_bytes()
-    assert Path(state["definition"]).read_bytes() == (management / "effective.yaml").read_bytes()
+    if state.get("version") == 2:
+        assert yaml_policy(root / "provisioning" / (name + ".yaml")) == yaml_policy(management / "provisioning.yaml")
+        E2EHelper.run_kvm_vm("backup", "check-management", name, str(management))
+    else:
+        assert Path(state["definition"]).read_bytes() == (management / "effective.yaml").read_bytes()
     assert before == {p.relative_to(root / "cloud" / name): digest(p)
                       for p in (root / "cloud" / name).rglob("*") if p.is_file()}
     assert expected == E2EHelper.ssh_exec(ip, key, identity_command)

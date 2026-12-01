@@ -116,7 +116,7 @@ def main():
     root.mkdir(mode=0o755)
     root.chmod(0o755)
     for variable, folder in (("KVM_VM_DISK_DIR", "disks"), ("KVM_VM_CLOUD_DIR", "cloud"),
-                             ("KVM_VM_STATE_DIR", "state"), ("KVM_VM_DEF_DIR", "definitions")):
+                             ("KVM_VM_STATE_DIR", "state"), ("KVM_VM_DEF_DIR", "definitions"), ("KVM_VM_PROVISIONING_DIR", "provisioning")):
         os.environ[variable] = str(root / folder)
     print("Retained test root: " + str(root), flush=True)
     key = root / "guest-key"
@@ -216,7 +216,7 @@ def main():
     assert code == 0, out
     pause = int(re.search(r"frozen for (\d+) ms", out).group(1))
     write_point_data(ip, key, 2)
-    change_definition(name, state["definition"], 2, 1536)
+    change_definition(name, state.get("definition"), 2, 1536)
     started = time.monotonic()
     code, out = kvm("snapshot", "rollback", name, "--yes", "--force")
     assert code == 0, out

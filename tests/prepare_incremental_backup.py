@@ -44,11 +44,13 @@ def write_point_data(ip, key, point):
 
 
 def change_definition(name, definition_path, vcpus, memory_mib):
-    """Change persistent libvirt configuration and effective YAML together."""
+    """Native hardware changes use libvirt only; v1 also updates effective YAML."""
     run("virsh", "setmaxmem", name, "%dM" % memory_mib, "--config")
     run("virsh", "setmem", name, "%dM" % memory_mib, "--config")
     run("virsh", "setvcpus", name, str(vcpus), "--maximum", "--config")
     run("virsh", "setvcpus", name, str(vcpus), "--config")
+    if definition_path is None:
+        return
     text = Path(definition_path).read_text(encoding="utf-8")
     text = re.sub(r"(?m)^(\s+vcpus:) \d+$", r"\g<1> %d" % vcpus, text)
     text = re.sub(r"(?m)^(\s+memory_mib:) \d+$", r"\g<1> %d" % memory_mib, text)
@@ -57,7 +59,12 @@ def change_definition(name, definition_path, vcpus, memory_mib):
 
 
 def capture_management(name, state_path, state, destination):
-    destination.mkdir(parents=True)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    native = state.get("version") == 2
+    if native:
+        E2EHelper.run_kvm_vm("backup", "capture-management", name, str(destination))
+    else:
+        destination.mkdir()
     xml = run("virsh", "dumpxml", name, "--inactive")
     domain = ET.fromstring(xml)
     if any(domain.find(path) is not None for path in ("os/loader", "os/nvram", "devices/tpm", "devices/hostdev")):
@@ -65,13 +72,20 @@ def capture_management(name, state_path, state, destination):
     disks = domain.findall("devices/disk[@device='disk']")
     if len(disks) != 1 or disks[0].find("source").get("file") != state["disk"]:
         raise RuntimeError("Unexpected disk topology")
-    (destination / "domain.xml").write_text(xml, encoding="utf-8")
+    if native:
+        captured = ET.parse(destination / "domain.xml").getroot()
+        # The capture API serializes XML, so compare semantic trees.
+        if ET.tostring(captured) != ET.tostring(domain):
+            raise RuntimeError("Native captured XML changed")
+    else:
+        (destination / "domain.xml").write_text(xml, encoding="utf-8")
     (destination / "live.xml").write_text(run("virsh", "dumpxml", name), encoding="utf-8")
     (destination / "dominfo.txt").write_text(run("virsh", "dominfo", name), encoding="utf-8")
     (destination / "network.xml").write_text(run("virsh", "net-dumpxml", "default"), encoding="utf-8")
-    shutil.copy2(state_path, destination / "state.json")
-    shutil.copy2(state["definition"], destination / "effective.yaml")
-    shutil.copytree(state["cloud_dir"], destination / "cloud")
+    if not native:
+        shutil.copy2(state_path, destination / "state.json")
+        shutil.copy2(state["definition"], destination / "effective.yaml")
+        shutil.copytree(state["cloud_dir"], destination / "cloud")
     return xml
 
 
@@ -260,7 +274,7 @@ def main():
     for variable, folder in (("KVM_VM_DISK_DIR", "disks"),
                              ("KVM_VM_CLOUD_DIR", "cloud"),
                              ("KVM_VM_STATE_DIR", "state"),
-                             ("KVM_VM_DEF_DIR", "definitions")):
+                             ("KVM_VM_DEF_DIR", "definitions"), ("KVM_VM_PROVISIONING_DIR", "provisioning")):
         os.environ[variable] = str(root / folder)
     print("Retained test root: " + str(root), flush=True)
     key = root / "guest-key"
@@ -294,7 +308,7 @@ def main():
         if point > 0:
             write_point_data(ip, key, point)
         if (vcpus, memory) != POINT_CONFIG[max(point - 1, 0)]:
-            change_definition(name, state["definition"], vcpus, memory)
+            change_definition(name, state.get("definition"), vcpus, memory)
         if point == 0:
             write_point_data(ip, key, 0)
         directory = points / str(point)
