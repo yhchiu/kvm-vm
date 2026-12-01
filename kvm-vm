@@ -54,6 +54,8 @@ except ImportError:
     sys.exit(2)
 
 VERSION = "2.1.0"
+# Only enable after every reader, writer and recovery adapter is converted.
+NATIVE_CUTOVER_ENABLED = False
 LIBVIRT_URI = os.environ.get("KVM_VM_LIBVIRT_URI", "qemu:///system")
 BASE_DIR = Path(os.environ.get("KVM_VM_BASE_DIR", "/var/lib/libvirt/images/base"))
 VM_DIR = Path(os.environ.get("KVM_VM_DISK_DIR", "/var/lib/libvirt/images/vm"))
@@ -1995,11 +1997,14 @@ def cloud_network_data(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def make_cloud_files(cfg: Dict[str, Any], source_def_dir: Path, *, reset_ssh_port: bool = False,
-                     password_hash: Optional[str] = None, new_directory: bool = False) -> Tuple[Path, Path, Path, str]:
+                     password_hash: Optional[str] = None, new_directory: bool = False,
+                     cloud_directory: Optional[Path] = None) -> Tuple[Path, Path, Path, str]:
     if cfg["cloud_init"].get("console_password") and not password_hash:
         raise KVMError("Console password provisioning requires a delivered credential")
     name = cfg["vm"]["name"]
-    cdir = CLOUD_DIR / name
+    cdir = CLOUD_DIR / name if cloud_directory is None else cloud_directory
+    if cloud_directory is not None and not new_directory:
+        raise KVMError("Explicit cloud staging directory must be newly reserved")
     if new_directory:
         if not cdir.is_dir() or any(cdir.iterdir()):
             raise KVMError(f"Expected a newly reserved empty cloud-init directory: {cdir}")
@@ -2637,6 +2642,76 @@ def project_native_state(name: str, legacy: Dict[str, Any], cfg: Dict[str, Any],
     return result
 
 
+def require_native_cutover() -> None:
+    if not NATIVE_CUTOVER_ENABLED:
+        raise KVMError("Native lifecycle is not active; complete the v3 cutover first. Do not activate staged records manually.")
+
+
+def check_native_reinstall_pending(name: str, state: Dict[str, Any]) -> None:
+    if (list(Path(state["disk"]).parent.glob(f".{name}-native-reinstall-*"))
+            or list(Path(state["cloud_dir"]).parent.glob(f".{name}-native-cloud-*"))):
+        raise KVMError("Unresolved native reinstall staging exists; inspect recovery before retrying")
+
+
+def native_lifecycle_context(name: str, state: Dict[str, Any], *, own_reinstall: bool = False):
+    """Resolve active native records; never fall back to legacy policy."""
+    require_native_cutover()
+    state = validate_native_state(name, state)
+    state_path = STATE_DIR / f"{name}.json"
+    if not trusted_template_path(state_path, directory=False) or validate_native_state(name, load_state(name)) != state:
+        raise KVMError(f"Native state changed or is missing for {name}")
+    if (Path(state["disk"]) != VM_DIR / f"{name}.qcow2"
+            or Path(state["cloud_dir"]) != CLOUD_DIR / name):
+        raise KVMError(f"Noncanonical native ownership paths for {name}")
+    if not own_reinstall:
+        check_native_reinstall_pending(name, state)
+    root = read_domain_config(name)
+    verify_native_resources(name, state, root)
+    meta = Path(state["cloud_dir"]) / "meta-data"
+    if meta.is_symlink() or not meta.is_file() or yaml_load(meta).get("instance-id") != state["instance_id"]:
+        raise KVMError(f"Cloud-init instance identity mismatch for {name}")
+    return state, read_provisioning(name), root
+
+
+def native_operation_config(name: str, state: Dict[str, Any], policy: Dict[str, Any], root: ET.Element) -> Dict[str, Any]:
+    """Small in-memory adapter for existing renderers; never persist hardware."""
+    nic = native_primary_nic(root, state["primary_nic"])
+    source = nic.find("source")
+    mac = nic.find("mac")
+    kind = nic.get("type")
+    attachment = {"bridge": ("bridge", "bridge"), "direct": ("macvtap", "dev"),
+                  "network": ("nat", "network")}.get(kind)
+    if not attachment or source is None or mac is None or not source.get(attachment[1]):
+        raise KVMError(f"Unsupported native NIC attachment for {name}")
+    if kind == "direct" and source.get("mode") != "bridge":
+        raise KVMError("Only bridge-mode macvtap is supported by native provisioning")
+    mode = attachment[0]
+    key = {"bridge": "bridge", "macvtap": "parent", "nat": "libvirt_network"}[mode]
+    image = copy.deepcopy(policy["image"])
+    variant = image.pop("os_variant", None)
+    return {"vm": {"name": name, "uuid": state["uuid"], "start": True, "os_variant": variant},
+            "storage": {"image": image},
+            "network": {**copy.deepcopy(policy["network"]), "mode": mode,
+                        key: source.get(attachment[1]), "mac": mac.get("address").lower()},
+            "cloud_init": copy.deepcopy(policy["cloud_init"])}
+
+
+def save_lifecycle_policy(path: Path, cfg: Dict[str, Any], *, field: str) -> None:
+    if not cfg.get("vm", {}).get("uuid"):
+        save_effective_definition(path, cfg)
+        return
+    name = cfg["vm"]["name"]
+    state, policy, root = native_lifecycle_context(name, load_state(name))
+    if state["uuid"] != cfg["vm"]["uuid"] or path != PROVISIONING_DIR / f"{name}.yaml":
+        raise KVMError("Native policy identity changed")
+    if field not in {"maintenance", "console_password"}:
+        raise KVMError("Unsupported lifecycle policy update")
+    if native_operation_config(name, state, policy, root)["network"]["mac"] != cfg["network"]["mac"]:
+        raise KVMError("Native primary NIC changed during policy update")
+    policy["cloud_init"][field] = cfg["cloud_init"][field]
+    save_effective_definition(path, validate_provisioning(policy))
+
+
 def migration_sources(name: str):
     if not NAME_RE.fullmatch(name):
         raise KVMError("Invalid domain name")
@@ -2894,13 +2969,19 @@ def cmd_clone(args: argparse.Namespace) -> int:
         raise KVMError(f"Source VM must be shut off before cloning (current state: {state})")
     check_recovery_metadata(source_name)
     source_state = load_state(source_name)
+    native_source = None
+    if source_state and source_state.get("version") == 2:
+        native_source = native_lifecycle_context(source_name, source_state)
+        if state.lower() not in {"shut off", "shutoff"}:
+            raise KVMError("Native clone requires a confirmed shut-off source")
     src_disk = checked_domain_disk(source_name, source_state)
 
     cfg = normalize_definition(yaml_load(p), for_clone=True)
     if is_template:
         prepare_template_definition(cfg, p)
     source_definition = Path(source_state.get("definition") or DEF_DIR / f"{source_name}.yaml") if source_state else DEF_DIR / f"{source_name}.yaml"
-    source_config = yaml_load(source_definition) if source_definition.exists() else {}
+    source_config = (native_operation_config(source_name, *native_source) if native_source
+                     else yaml_load(source_definition) if source_definition.exists() else {})
     inherit_os_variant(cfg, source_name, source_config)
     destination = vars(args).get("console_password_file")
     deliver_console_credential(cfg, destination, preview=True)
@@ -2937,6 +3018,13 @@ def cmd_clone(args: argparse.Namespace) -> int:
     owned = {}
     definition_started = False
     try:
+        if native_source:
+            native_lifecycle_context(source_name, source_state)
+            if domain_state(source_name).lower() not in {"shut off", "shutoff"}:
+                raise KVMError("Native clone source is no longer shut off")
+            check_recovery_metadata(source_name)
+            if checked_domain_disk(source_name, source_state) != src_disk:
+                raise KVMError("Native clone source disk changed")
         make_disk_from_clone(src_disk, disk, cfg["storage"].get("disk_gib"))
         owned[disk] = disk.lstat()
         restore_selinux([disk])
@@ -3183,8 +3271,247 @@ def check_storage_dependents(name: str, disk: Path, state: Optional[Dict[str, An
             candidates.add(backing)
 
 
+def make_native_disk(base: Path, dst: Path, capacity: int) -> None:
+    """Create a standalone QCOW2 image with the exact existing virtual size."""
+    info = qemu_img_info(base)
+    size = info.get("virtual-size")
+    if (type(size) is not int or not 0 < size <= capacity
+            or info.get("format") not in {"raw", "qcow2"}
+            or info.get("backing-filename") or dig(info, "format-specific", "data", "data-file")):
+        raise KVMError("Base image is incompatible with the existing disk capacity or format")
+    if dst.exists() or dst.is_symlink():
+        raise KVMError("Native staging disk already exists")
+    run(["qemu-img", "convert", "-f", info["format"], "-O", "qcow2", str(base), str(dst)])
+    if size != capacity:
+        run(["qemu-img", "resize", str(dst), str(capacity)])
+    result = qemu_img_info(dst)
+    if result.get("format") != "qcow2" or result.get("virtual-size") != capacity or result.get("backing-filename"):
+        raise KVMError("Replacement disk capacity or format verification failed")
+
+
+def native_reinstall_preflight(name: str, state: Dict[str, Any], *, force: bool):
+    state, policy, root = native_lifecycle_context(name, state, own_reinstall=True)
+    status = domain_state(name).lower()
+    if status not in {"shut off", "shutoff", "running", "paused"}:
+        raise KVMError(f"Unsupported or unknown domain state: {status}")
+    running = status in {"running", "paused"}
+    if running and not force:
+        raise KVMError("Shut down the VM first or explicitly use --force")
+    info = dominfo_map(name)
+    if info.get("Persistent", "").lower() != "yes" or info.get("Managed save", "").lower() != "no":
+        raise KVMError("Native reinstall requires a persistent domain without managed save")
+    autostart = info.get("Autostart", "").lower()
+    if autostart not in {"enable", "disable", "yes", "no"}:
+        raise KVMError("Cannot determine domain autostart policy")
+    check_recovery_metadata(name)
+    if checked_domain_disk(name, state) != Path(state["disk"]):
+        raise KVMError("Native system disk identity changed")
+    verify_native_resources(name, state, read_domain_config(name, inactive=False))
+    device = next(item for item in root.findall("./devices/disk[@device='disk']")
+                  if item.find("source").get("file") == state["disk"])
+    driver = device.find("driver")
+    if driver is None or driver.get("type") != "qcow2" or qemu_img_info(Path(state["disk"]), shared=running).get("format") != "qcow2":
+        raise KVMError("Native reinstall currently requires a QCOW2 system disk and driver")
+    check_storage_dependents(name, Path(state["disk"]), state)
+    capacity = native_system_capacity(name, state, root, shared=running)
+    return state, policy, root, capacity, autostart in {"enable", "yes"}, running
+
+
+def replace_record_bytes(path: Path, content: bytes) -> None:
+    """Replace an existing trusted management file without changing ownership."""
+    if not trusted_template_path(path, directory=False):
+        raise KVMError(f"Missing management record: {path}")
+    original = path.stat()
+    fd, filename = tempfile.mkstemp(prefix=".native-record-", dir=path.parent)
+    tmp = Path(filename)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchown(stream.fileno(), original.st_uid, original.st_gid)
+            os.fchmod(stream.fileno(), stat.S_IMODE(original.st_mode))
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        sync_native_path(path.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def sync_native_path(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def native_reinstall(args: argparse.Namespace, state: Dict[str, Any]) -> int:
+    """Phase 3 implementation. Native activation remains gated until cutover."""
+    require_native_cutover()
+    require_commands(["virsh", "qemu-img"])
+    require_cloud_seed_generator()
+    name = args.name
+    state = validate_native_state(name, state)
+    disk = Path(state["disk"])
+    cloud = Path(state["cloud_dir"])
+    check_native_reinstall_pending(name, state)
+    state, old_policy, root, capacity, autostart, running = native_reinstall_preflight(name, state, force=args.force)
+    cfg = native_operation_config(name, state, old_policy, root)
+    apply_os_override(cfg, os_arg=args.os, image_url=args.image_url, image_path=args.image_path, os_variant=args.os_variant)
+    image = cfg["storage"]["image"]
+    if not any(image.get(key) for key in ("distro", "url", "path")):
+        raise KVMError("Native reinstall requires a configured base image")
+    # Do not claim that a new OS is compatible with an arbitrary existing
+    # firmware/device layout or leave stale libosinfo metadata. Cross-image
+    # selection needs an explicit compatibility contract before cutover.
+    policy = copy.deepcopy(old_policy)
+    policy["image"] = {**image, **({"os_variant": cfg["vm"]["os_variant"]} if cfg["vm"]["os_variant"] else {})}
+    policy = validate_provisioning(policy)
+    if policy["image"] != old_policy["image"]:
+        raise KVMError("Changing native OS image/variant is not enabled pending compatibility validation; same-policy reinstall only")
+    validate_network_attachment(cfg["network"])
+    if args.allow_ip_conflict and autostart:
+        raise KVMError("Cannot stage a conflicting IP with autostart enabled")
+    check_local_ip_conflicts(cfg, no_start=args.no_start, allow_conflict=args.allow_ip_conflict, skip_vm=name)
+    resolve_ssh_keys(cfg["cloud_init"]["ssh_authorized_keys"], PROVISIONING_DIR)
+    destination = getattr(args, "console_password_file", None)
+    deliver_console_credential(cfg, destination, preview=True)
+    local = local_base_image(cfg)
+    if local is not None:
+        size = qemu_img_info(local).get("virtual-size")
+        if type(size) is not int or not 0 < size <= capacity:
+            raise KVMError("Base image does not fit the existing virtual disk")
+    if args.dry_run:
+        print(f"dry-run: native reinstall {name}; UUID={state['uuid']}; disk={capacity} bytes; persistent XML preserved")
+        return 0
+    confirm_reinstall(name, args.yes)
+    base = acquire_base_image(cfg, args.refresh_image)
+    if base.samefile(disk):
+        raise KVMError("Base image is the existing system disk")
+    password_hash = deliver_console_credential(cfg, destination, preview=False)
+    original_xml = ET.tostring(root)
+    state_path = STATE_DIR / f"{name}.json"
+    policy_path = PROVISIONING_DIR / f"{name}.yaml"
+    original_state = state_path.read_bytes()
+    original_policy = policy_path.read_bytes()
+    disk_stage = Path(tempfile.mkdtemp(prefix=f".{name}-native-reinstall-", dir=disk.parent))
+    cloud_stage = None
+    mutation_started = False
+    completed = False
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt("Native reinstall terminated")
+    previous_term = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        cloud_stage = Path(tempfile.mkdtemp(prefix=f".{name}-native-cloud-", dir=cloud.parent))
+        new_cloud = cloud_stage / "replacement"
+        new_cloud.mkdir(mode=0o700)
+        new_disk = disk_stage / "replacement.qcow2"
+        make_native_disk(base, new_disk, capacity)
+        _, _, _, instance_id = make_cloud_files(cfg, PROVISIONING_DIR, password_hash=password_hash,
+                                               new_directory=True, cloud_directory=new_cloud)
+        # Preserve ownership and mode of existing disk and media, including
+        # libvirt-specific ownership on hosts using dynamic DAC labels.
+        for old, new in ((disk, new_disk), (Path(state["seed"]), new_cloud / "seed.img")):
+            st = old.stat()
+            os.chown(new, st.st_uid, st.st_gid)
+            os.chmod(new, stat.S_IMODE(st.st_mode))
+            sync_native_path(new)
+        for path in new_cloud.iterdir():
+            sync_native_path(path)
+        sync_native_path(new_cloud)
+        # Recheck immediately before the first mutating libvirt operation.
+        def recheck(force):
+            current, current_policy, current_root, current_capacity, current_auto, active = native_reinstall_preflight(name, state, force=force)
+            if (current != state or current_policy != old_policy or ET.tostring(current_root) != original_xml
+                    or current_capacity != capacity or current_auto != autostart
+                    or state_path.read_bytes() != original_state or policy_path.read_bytes() != original_policy):
+                raise KVMError("Native reinstall inputs changed during preparation")
+            check_local_ip_conflicts(cfg, no_start=args.no_start, allow_conflict=args.allow_ip_conflict, skip_vm=name)
+            return active
+        running = recheck(args.force)
+        for filename, content in (("domain.xml", original_xml), ("state.json", original_state), ("provisioning.yaml", original_policy)):
+            path = disk_stage / filename
+            path.write_bytes(content)
+            path.chmod(0o600)
+            sync_native_path(path)
+        note = disk_stage / "RECOVERY.txt"
+        note.write_text(f"Native reinstall {name}, UUID {state['uuid']}\nOriginal autostart: {autostart}\n"
+                        f"Disk: {disk}\nCloud: {cloud}\nCloud staging: {cloud_stage}\n"
+                        "Do not start the domain or retry until disk, seed and records are reconciled.\n"
+                        "See docs/plans/v3-phase-3-4-handoff.md.\n", encoding="utf-8")
+        note.chmod(0o600)
+        sync_native_path(note)
+        sync_native_path(disk_stage)
+        sync_native_path(disk_stage.parent)
+        sync_native_path(cloud_stage)
+        sync_native_path(cloud_stage.parent)
+        mutation_started = True
+        if running:
+            run(["virsh", "-c", LIBVIRT_URI, "destroy", state["uuid"]])
+        if domain_state(name).lower() not in {"shut off", "shutoff"}:
+            raise KVMError("Domain is not confirmed shut off")
+        recheck(False)
+        if autostart:
+            run(["virsh", "-c", LIBVIRT_URI, "autostart", state["uuid"], "--disable"])
+        if dominfo_map(name).get("Autostart", "").lower() not in {"disable", "no"}:
+            raise KVMError("Cannot confirm autostart disabled before replacement")
+        if domain_state(name).lower() not in {"shut off", "shutoff"} or ET.tostring(read_domain_config(name)) != original_xml:
+            raise KVMError("Domain changed before disk replacement")
+        # Keep old disk inode and old cloud directory until commit/start has
+        # succeeded. Never overwrite either recovery copy during retry.
+        os.link(disk, disk_stage / "original.qcow2")
+        sync_native_path(disk_stage)
+        os.replace(new_disk, disk)
+        sync_native_path(disk_stage)
+        sync_native_path(disk.parent)
+        os.replace(cloud, cloud_stage / "original")
+        sync_native_path(cloud_stage)
+        os.replace(new_cloud, cloud)
+        sync_native_path(cloud_stage)
+        sync_native_path(cloud.parent)
+        restore_selinux([disk, cloud, Path(state["seed"])])
+        updated = {**state, "instance_id": instance_id, "source": {"type": "base-image", "path": str(base)}}
+        replace_record_bytes(state_path, (json.dumps(validate_native_state(name, updated), indent=2) + "\n").encode())
+        # Image policy is unchanged for this batch; do not rewrite its YAML.
+        verified, verified_policy, verified_root = native_lifecycle_context(name, load_state(name), own_reinstall=True)
+        if (verified != updated or verified_policy != policy or ET.tostring(verified_root) != original_xml
+                or native_system_capacity(name, verified, verified_root, shared=False) != capacity):
+            raise KVMError("Native reinstall verification failed before boot")
+        if autostart:
+            run(["virsh", "-c", LIBVIRT_URI, "autostart", state["uuid"]])
+        expected_auto = {"enable", "yes"} if autostart else {"disable", "no"}
+        if dominfo_map(name).get("Autostart", "").lower() not in expected_auto:
+            raise KVMError("Could not restore original autostart policy")
+        if not args.no_start:
+            run(["virsh", "-c", LIBVIRT_URI, "start", state["uuid"]])
+        completed = True
+    except (Exception, KeyboardInterrupt) as exc:
+        if mutation_started:
+            log.error("Native reinstall incomplete; do not start/retry. Recovery retained at %s and %s", disk_stage, cloud_stage)
+        if isinstance(exc, OSError):
+            raise KVMError(f"Native reinstall filesystem operation failed: {exc}") from exc
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        if completed or not mutation_started:
+            for path in (disk_stage, cloud_stage):
+                if path is not None:
+                    try:
+                        shutil.rmtree(path)
+                    except OSError as exc:
+                        log.error("Could not remove native staging %s: %s; inspect before manual cleanup", path, exc)
+                        if completed:
+                            raise KVMError("Native replacement committed but staging cleanup failed") from exc
+    print(f"Reinstalled VM: {name} (UUID and persistent XML preserved)")
+    return 0
+
+
 @lifecycle_exclusive
 def cmd_reinstall(args: argparse.Namespace) -> int:
+    if NAME_RE.fullmatch(args.name):
+        active = load_state(args.name)
+        if active and active.get("version") == 2:
+            return native_reinstall(args, active)
     require_commands(["virsh", "virt-install", "qemu-img"])
     require_cloud_seed_generator()
     ensure_dirs()
@@ -3582,23 +3909,36 @@ def cmd_delete(args: argparse.Namespace) -> int:
     state = load_state(name)
     if not state and not args.keep_storage:
         raise KVMError("This VM is not managed by kvm-vm. Refusing to delete storage; use --keep-storage to undefine the domain only.")
+    native = bool(state and state.get("version") == 2)
+    if native:
+        state, _, _ = native_lifecycle_context(name, state)
     check_recovery_metadata(name)
     current_disk = checked_domain_disk(name, state, keep_storage=args.keep_storage)
     if not args.keep_storage:
         check_storage_dependents(name, current_disk, state)
     confirm_delete(name, args.yes)
-
-    st = domain_state(name)
-    if is_running_state(st):
-        if not args.force:
-            raise KVMError(f"VM is running ({st}). Shut it down first, or use --force to destroy it before delete.")
-        run(["virsh", "-c", LIBVIRT_URI, "destroy", name])
+    if native:
+        native_lifecycle_context(name, state)
         check_recovery_metadata(name)
         checked_domain_disk(name, state, keep_storage=args.keep_storage)
         if not args.keep_storage:
             check_storage_dependents(name, current_disk, state)
 
-    undefine_domain(name, keep_nvram=args.keep_storage)
+    st = domain_state(name)
+    if is_running_state(st):
+        if not args.force:
+            raise KVMError(f"VM is running ({st}). Shut it down first, or use --force to destroy it before delete.")
+        run(["virsh", "-c", LIBVIRT_URI, "destroy", state["uuid"] if native else name])
+        check_recovery_metadata(name)
+        checked_domain_disk(name, state, keep_storage=args.keep_storage)
+        if not args.keep_storage:
+            check_storage_dependents(name, current_disk, state)
+
+    if native:
+        native_lifecycle_context(name, state)
+        if domain_state(name).lower() not in {"shut off", "shutoff"}:
+            raise KVMError("Native delete requires a confirmed shut-off domain")
+    undefine_domain(state["uuid"] if native else name, keep_nvram=args.keep_storage)
 
     if state and not args.keep_storage:
         # Delete only paths created/tracked by this tool. Never use --remove-all-storage,
@@ -3614,6 +3954,8 @@ def cmd_delete(args: argparse.Namespace) -> int:
         cdir = Path(state.get("cloud_dir", "")) if state.get("cloud_dir") else None
         if cdir and cdir.exists() and str(cdir).startswith(str(CLOUD_DIR) + os.sep):
             shutil.rmtree(cdir)
+        if native:
+            (PROVISIONING_DIR / f"{name}.yaml").unlink()
         d = state.get("definition")
         if d:
             dp = Path(d)
@@ -4992,6 +5334,9 @@ def maintenance_target(name: str, *, operation: str = "Maintenance") -> Tuple[Pa
     if not domain_exists(name):
         raise KVMError(f"Domain does not exist: {name}")
     state = load_state(name)
+    if isinstance(state, dict) and state.get("version") == 2:
+        native, policy, root = native_lifecycle_context(name, state)
+        return PROVISIONING_DIR / f"{name}.yaml", native_operation_config(name, native, policy, root)
     path = DEF_DIR / f"{name}.yaml"
     if (not isinstance(state, dict) or state.get("managed_by") != "kvm-vm" or state.get("name") != name
             or state.get("definition") != str(path) or path.is_symlink() or not path.is_file()):
@@ -5029,6 +5374,14 @@ def maintenance_preview(name: str, cfg: Dict[str, Any]) -> None:
 
 
 def maintenance_require_running(name: str, cfg: Dict[str, Any]) -> None:
+    if cfg["vm"].get("uuid"):
+        state, _, root = native_lifecycle_context(name, load_state(name))
+        live = read_domain_config(name, inactive=False)
+        if state["uuid"] != cfg["vm"]["uuid"] or live.findtext("uuid") != state["uuid"]:
+            raise KVMError("Native maintenance identity changed")
+        mac = native_primary_nic(live, state["primary_nic"]).find("mac")
+        if mac is None or mac.get("address", "").lower() != cfg["network"]["mac"]:
+            raise KVMError("Native maintenance NIC changed")
     if domain_state(name) != "running":
         raise KVMError(f"Maintenance requires a running VM: {name}")
     if cfg["network"]["mac"].lower() not in domain_macs(name):
@@ -5118,7 +5471,7 @@ def cmd_maintenance_status(args: argparse.Namespace) -> int:
     maintenance_require_running(args.name, cfg)
     print("\nGuest timer and service state:")
     script = maintenance_status_script(maintenance_schedules(cfg), maintenance_resources(cfg))
-    print(maintenance_guest_exec(args.name, script), end="")
+    print(maintenance_guest_exec(cfg["vm"].get("uuid", args.name), script), end="")
     return 0
 
 
@@ -5174,8 +5527,8 @@ def cmd_maintenance_change(args: argparse.Namespace) -> int:
     check_domain_job(name)
     try:
         script = maintenance_command(schedules, reconcile=True, resources=maintenance_resources(cfg))
-        print(maintenance_guest_exec(name, MAINTENANCE_READY + script, mutate=True), end="")
-        save_effective_definition(path, cfg)
+        print(maintenance_guest_exec(cfg["vm"].get("uuid", name), MAINTENANCE_READY + script, mutate=True), end="")
+        save_lifecycle_policy(path, cfg, field="maintenance")
     except (KVMError, OSError, KeyboardInterrupt) as exc:
         log.error("Maintenance may be partially applied on %s. Inspect status and retry the intended policy; "
                   "the guest and saved definition are not a single transaction.", name)
@@ -5319,6 +5672,8 @@ def password_reset_target(name: str, cfg: Dict[str, Any]) -> str:
         raise KVMError("Could not verify domain UUID") from None
     if output(["virsh", "-c", LIBVIRT_URI, "domname", identifier]) != name:
         raise KVMError("Domain name does not match its UUID")
+    if cfg.get("vm", {}).get("uuid") and identifier != cfg["vm"]["uuid"]:
+        raise KVMError("Native password reset identity changed")
     return identifier
 
 
@@ -5372,9 +5727,9 @@ def cmd_reset_password(args: argparse.Namespace) -> int:
     if not enabled:
         ci["console_password"] = True
         try:
-            save_effective_definition(path, cfg)
+            save_lifecycle_policy(path, cfg, field="console_password")
         except (OSError, KVMError, KeyboardInterrupt):
-            raise KVMError("Guest password was reset but saving console policy failed; retain the credential and reconcile effective YAML") from None
+            raise KVMError("Guest password was reset but saving console policy failed; retain the credential and reconcile saved configuration") from None
     print(f"Password reset confirmed for '{user}' on '{name}'. Verify console login; retain the private credential file.")
     return 0
 
