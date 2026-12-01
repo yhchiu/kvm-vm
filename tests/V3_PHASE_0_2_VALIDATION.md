@@ -14,14 +14,15 @@ python3 -m pytest -q tests/test_native_migration.py tests/test_unit.py \
 
 Evidence: `archived test output`.
 
-The first full offline run was started at the baseline in the development
-worktree. It was not isolated from subsequent source changes and did not
-finish within the session. Failures appeared during the run; no definitive
-baseline pass/fail comparison can be claimed. The expanded regression run
-also exceeded the execution time limit without final counts. Partial logs
-are kept in evidence; they are not proof that the full suite passed. Repeat
-from a separate immutable baseline checkout and final candidate, including
-all NAT forward/NAT IP tests. Do not ignore previously observed failures.
+The full offline run started at baseline in the development worktree and
+finished with **1160 passed, 4 failed, 3 skipped, 31 deselected** in 378.75s.
+It was not isolated from subsequent source changes, so is not a definitive
+baseline/final comparison. All four failures were subprocess timeouts (15s):
+three NAT Forward integration tests and one NAT IP integration test. See
+`archived test output` for exact test names.
+The expanded regression run exceeded the execution time limit without final
+counts. Repeat both full suites independently from immutable checkouts and
+investigate the timeout causes before release. Do not claim full suite pass.
 
 No native record activation or native create persistence implemented in this
 batch; only staged candidate preparation. Real-host verification and release
