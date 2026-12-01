@@ -4,7 +4,7 @@
 
 獨立的 Python 3 工具，用於 Linux QEMU/KVM + libvirt Host 的設定巡檢，以及診斷 Guest 發出的 discard（TRIM/UNMAP）是否能在 Host 儲存層及 SSD 觀察到。工具區分「具備傳遞條件」與「實際觀測證據」，不將 Guest `fstrim` 成功直接視為 SSD 已收到 TRIM。
 
-**版本：**1.1.0。預設巡檢不會主動執行 TRIM，也不修改 VM 或儲存設定。執行中的 VM 預設包含 QMP 查詢；若要進行保守的靜態巡檢，請使用 `--no-qmp`（詳見安全性與限制）。
+**版本：**1.2.0。預設巡檢不會主動執行 TRIM，也不修改 VM 或儲存設定。執行中的 VM 預設包含 QMP 查詢；若要進行保守的靜態巡檢，請使用 `--no-qmp`（詳見安全性與限制）。
 
 ## 功能
 
@@ -151,7 +151,7 @@ sudo kvm-vm-check --drift web01 --no-guest      # 不查詢 Guest Agent
   DHCP     guest-runtime network.ipv6: "dhcp" -> ["2001:db8::10/64"]
 ```
 
-以 kvm-vm ownership record（`/var/lib/kvm-vm/state/<name>.json`，可用 `KVM_VM_STATE_DIR`／`--state-dir` 指定）引用的**有效 YAML** 為比較基準，不讀取範本、不套用建立 VM 的環境變數覆寫、不輸出 Cloud-init 密碼，也不載入主程式。沒有 ownership record 的 Domain 略過；已登記但 Domain 不存在則回報漂移。既有 ownership record 以名稱而非固定的 Domain UUID 識別 VM；請使用對應 libvirt connection 的 state 目錄。`qemu:///session` 必須指定其獨立 state 目錄。若在工具之外以相同名稱替換 VM，無法據此證明所有權。
+舊版 State v1 以 kvm-vm ownership record（`/var/lib/kvm-vm/state/<name>.json`，可用 `KVM_VM_STATE_DIR`／`--state-dir` 指定）引用的**有效 YAML** 為比較基準，不讀取範本、不套用建立 VM 的環境變數覆寫、不輸出 Cloud-init 密碼，也不載入主程式（舊版紀錄）。沒有 ownership record 的 Domain 略過；已登記但 Domain 不存在則回報漂移。既有 ownership record 以名稱而非固定的 Domain UUID 識別 VM；請使用對應 libvirt connection 的 state 目錄。`qemu:///session` 必須指定其獨立 state 目錄。若在工具之外以相同名稱替換 VM，無法據此證明所有權。
 
 | 項目 | 比對範圍及依據 |
 | --- | --- |
@@ -165,7 +165,7 @@ sudo kvm-vm-check --drift web01 --no-guest      # 不查詢 Guest Agent
 
 關機仍可比對 Persistent XML；運行中的 VM 另比對 Live XML。僅查詢可明確識別的受管磁碟容量，執行中以 Live 磁碟為準，支援可見的 Snapshot backing chain。若 backing chain 資訊不足則為 `UNKNOWN`，不直接視為磁碟已替換。未宣告磁碟大小的 Clone 略過容量檢查。以既有單磁碟、單 NIC 的建立規格為基準；新增裝置會提示但不移除。
 
-Guest IP 查詢並非組態管理：DHCP 不比對固定 IP；disabled 不代表一定不存在位址；IPv6 Link-local 位址不列入。IP 一致不代表 Gateway、DNS、Guest 持久設定、DHCP 模式、RA/SLAAC、網路連通性或 Seed 內容一致。QGA 不可用、VM 未運行、MAC 不符或 `--no-guest` 時，靜態 IP 為 `UNKNOWN`。NAT Reservation 與 Port Forwarding 另由 `kvm-vm-nat-ip`、`kvm-vm-forward` 管理。本模式不檢查 Seed 內容、Guest 設定檔、套件或 Backup metadata。
+Guest IP 查詢並非組態管理：DHCP 不比對固定 IP；disabled 不代表一定不存在位址；IPv6 Link-local 位址不列入。IP 一致不代表 Gateway、DNS、Guest 持久設定、DHCP 模式、RA/SLAAC、網路連通性或 Seed 內容一致。QGA 不可用、VM 未運行、MAC 不符或 `--no-guest` 時，靜態 IP 為 `UNKNOWN`。NAT Reservation 與 Port Forwarding 另由 `kvm-vm-nat-ip`、`kvm-vm-forward` 管理。本模式不檢查掛載的 Seed ISO 內容、Guest 設定檔、套件或 Backup metadata。
 
 | 狀態 | 意義 |
 | --- | --- |
@@ -174,10 +174,19 @@ Guest IP 查詢並非組態管理：DHCP 不比對固定 IP；disabled 不代表
 | `UNKNOWN` | 證據不足，無法確認 |
 | `SKIPPED` | 無適用且受支援的比對 |
 | `DHCP` | 動態位址，觀測結果僅供參考 |
+| `DIFFERENT` | 新版 Live 與 Persistent 差異，僅供參考 |
 
-JSON 使用 `mode: "drift"`、`vms[].drift[]`（`field`、`scope`、`configured`、`observed`、`status`、選用 `note`）、`errors`、`summary`、`exit_code`。退出碼：**0** 未發現確定差異或執行錯誤；**1** 有差異；**2** 參數／依賴／檢查錯誤（優先）；**3** strict 模式存在 UNKNOWN 或未檢查到受管 VM，且無差異／錯誤；**130** 使用者中斷。0 不代表整台 VM 所有設定都一致。報告包含名稱、IP 及路徑，應妥善保管。
+JSON Schema 升為 `schema_version: 2`，受管報告新增 `record_version`，summary 新增 `DIFFERENT`。JSON 使用 `mode: "drift"`、`vms[].drift[]`（`field`、`scope`、`configured`、`observed`、`status`、選用 `note`）、`errors`、`summary`、`exit_code`。退出碼：**0** 未發現確定差異或執行錯誤；**1** 有差異；**2** 參數／依賴／檢查錯誤（優先）；**3** strict 模式存在 UNKNOWN 或未檢查到受管 VM，且無差異／錯誤；**130** 使用者中斷。0 不代表整台 VM 所有設定都一致。報告包含名稱、IP 及路徑，應妥善保管。
 
 Drift 模式不寫入設定、不觸發 FITRIM、不執行 QMP 或 guest-exec、不自動修正、不取得寫入鎖、不新增常駐服務。結果是盡力取得的當下觀測，並非原子 Snapshot；避免與 Create/Reinstall/Restore 或外部變更同時執行，完成後再檢查。請用 `virsh`、Guest 原生工具或 `kvm-vm-ip` 進行有意的修改，再明確同步有效 YAML，不要依 Runtime 觀測盲目覆寫設定。
+
+### 新版 Provisioning 紀錄（v3 開發預覽）
+
+State v2 使用 UUID 綁定的資源紀錄及對應 Provisioning YAML，不再讀取遺留的完整 YAML。只有新版紀錄需要載入同版本的 kvm-vm 主程式（或管理員指定的可信絕對路徑 `KVM_VM_CORE`）。新舊 VM 可一起檢查；Host／TRIM 模式仍可獨立使用。正式切換閘門仍關閉，不可將遷移候選檔案直接啟用。
+
+新版檢查 Domain UUID／名稱、系統磁碟來源或可見 backing chain、Seed 附掛及 Host 資源路徑、主要 NIC 綁定、靜態 IP 與 Prefix、Host `meta-data` Instance ID 及 `network-config` 與 Provisioning 產生結果的一致性。CPU、記憶體、Machine、主要 NIC 及裝置數量改為 Live／Persistent 比較，差異標記 `DIFFERENT`，不再與舊 YAML 比較。磁碟擴容或額外裝置本身不是設定錯誤。Provisioning 缺失或無效時回報檢查錯誤，不退回舊 YAML。
+
+Seed 檢查僅比對 Host 端產物，未讀取 ISO 內容或確認 QEMU 持有的 inode，故保留 `UNKNOWN`；即使其他檢查一致，`--strict` 仍可能回傳 3。不宣稱 Guest 持久設定、DNS／Gateway、連通性或完整硬體設定均一致。保持唯讀，不新增服務。
 
 ## CLI 參數
 
@@ -187,6 +196,7 @@ Drift 模式不寫入設定、不觸發 FITRIM、不執行 QMP 或 guest-exec、
 | `--uri URI` | `qemu:///system`（預設）或 `qemu:///session`；僅支援本機連線 |
 | `--drift` | 獨立唯讀設定漂移報告 |
 | `--state-dir PATH` | Drift state 目錄，預設為 `KVM_VM_STATE_DIR` 或 `/var/lib/kvm-vm/state` |
+| `--provisioning-dir PATH` | 新版 Provisioning 目錄，預設 `KVM_VM_PROVISIONING_DIR` 或 `/etc/kvm-vm/provisioning` |
 | `--no-guest` | Drift 模式略過 Guest Agent IP 查詢 |
 | `--disk TARGET` | 指定磁碟，例如 `vda`；必須明確指定一台 VM |
 | `--watch SECONDS` | 正整數秒數的觀測時間；需指定一台 running VM |

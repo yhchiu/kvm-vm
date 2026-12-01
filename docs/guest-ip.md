@@ -101,3 +101,12 @@ Before production use, complete the real-host matrix in
 
 References: [virsh change-media](https://libvirt.org/manpages/virsh.html#change-media),
 [NetworkManager settings](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/nm-settings-nmcli.html).
+
+## v3 development preview
+
+For native state v2, the IP tool reads the bound persistent NIC and provisioning
+policy, updates only IPv4/IPv6 policy fields, and uses the verified UUID for guest
+and media operations. Existing Seed behavior and single-NIC writer restrictions
+remain. Legacy state v1 still uses its effective definition. Native writes remain
+gated; do not activate staged migration records. `--config-only` and
+`--no-seed-update` retain their original semantics. No new dependency or daemon.

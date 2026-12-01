@@ -63,3 +63,7 @@ Seed 檔案與備份，確認後才重試；若 CD-ROM 未掛載，先確認原 
 
 目前為開發版本，離線測試已納入；正式環境使用前須完成
 [KVM 實機驗收清單](../tests/GUEST_IP_ACCEPTANCE.md)。
+
+## v3 開發預覽
+
+新版 State v2 讀取受管 Persistent NIC 與 Provisioning，只更新 IPv4／IPv6 策略欄位，以已驗證 UUID 執行 Guest 與換片操作。Seed 行為及單 NIC 寫入限制保持不變。State v1 仍讀寫有效 YAML。新版寫入受切換閘門保護，不可手動啟用遷移候選資料。`--config-only`、`--no-seed-update` 語意不變，不新增依賴或常駐服務。

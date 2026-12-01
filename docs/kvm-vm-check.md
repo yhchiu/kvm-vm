@@ -4,7 +4,7 @@ English | [繁體中文](kvm-vm-check.zh-TW.md)
 
 A standalone Python 3 tool for auditing local Linux QEMU/KVM hosts managed by libvirt and diagnosing whether guest discard (TRIM/UNMAP) is observed at the host storage and SSD layers. It distinguishes configuration capability from runtime evidence, rather than treating a successful guest `fstrim` as proof of SSD discard.
 
-**Version:** 1.1.0. The default audit does not initiate TRIM or change VM/storage configuration. QMP queries are enabled by default for active domains; use `--no-qmp` for a conservative static-only audit (see Safety).
+**Version:** 1.2.0. The default audit does not initiate TRIM or change VM/storage configuration. QMP queries are enabled by default for active domains; use `--no-qmp` for a conservative static-only audit (see Safety).
 
 ## Features
 
@@ -151,7 +151,7 @@ Example (abbreviated):
   DHCP     guest-runtime network.ipv6: "dhcp" -> ["2001:db8::10/64"]
 ```
 
-The audit compares the **saved effective YAML** referenced by the `kvm-vm` ownership record (`/var/lib/kvm-vm/state/<name>.json`, or `KVM_VM_STATE_DIR` / `--state-dir`). It does not read templates, apply provisioning environment overrides, print cloud-init credentials, or import the main program. Domains without ownership records are skipped, and registered records without domains are reported as drift. Legacy ownership records identify VMs by name, not immutable domain UUID; use the state directory belonging to the selected libvirt connection. For `qemu:///session`, explicitly select that session's separate state directory. The audit cannot certify ownership after an out-of-band same-name replacement.
+For legacy (state v1) records, the audit compares the **saved effective YAML** referenced by the `kvm-vm` ownership record (`/var/lib/kvm-vm/state/<name>.json`, or `KVM_VM_STATE_DIR` / `--state-dir`). It does not read templates, apply provisioning environment overrides, print cloud-init credentials, or import the main program for legacy records. Domains without ownership records are skipped, and registered records without domains are reported as drift. Legacy ownership records identify VMs by name, not immutable domain UUID; use the state directory belonging to the selected libvirt connection. For `qemu:///session`, explicitly select that session's separate state directory. The audit cannot certify ownership after an out-of-band same-name replacement.
 
 | Area | Compared values / evidence |
 | --- | --- |
@@ -165,7 +165,7 @@ The audit compares the **saved effective YAML** referenced by the `kvm-vm` owner
 
 Persistent XML is checked even for stopped VMs; live XML is checked separately for active VMs. Disk capacity is queried for the identifiable managed disk only, using the active disk when running (including a visible snapshot backing chain). Missing chain evidence is `UNKNOWN`, not evidence of a disk replacement. Clones with no declared disk size skip the capacity comparison. The original tool's single-disk/NIC provisioning model is the baseline; extra devices are reported, never removed.
 
-Guest IP observations are not a configuration manager: DHCP addresses are not compared to static addresses; disabled families are not asserted to have no addresses; IPv6 link-local addresses are excluded. A matching static IP does not prove Guest persistence, Gateway/DNS, DHCP method, RA/SLAAC, reachability or seed contents. Guest Agent failure, a non-running VM, a MAC mismatch or `--no-guest` makes a static IP `UNKNOWN`. NAT reservations and port forwarding are not checked here (use `kvm-vm-nat-ip` and `kvm-vm-forward`). Seed contents, guest network files, package configuration and backup metadata are out of scope.
+Guest IP observations are not a configuration manager: DHCP addresses are not compared to static addresses; disabled families are not asserted to have no addresses; IPv6 link-local addresses are excluded. A matching static IP does not prove Guest persistence, Gateway/DNS, DHCP method, RA/SLAAC, reachability or seed contents. Guest Agent failure, a non-running VM, a MAC mismatch or `--no-guest` makes a static IP `UNKNOWN`. NAT reservations and port forwarding are not checked here (use `kvm-vm-nat-ip` and `kvm-vm-forward`). Mounted seed image contents, guest network files, package configuration and backup metadata are out of scope.
 
 | Status | Meaning |
 | --- | --- |
@@ -174,10 +174,35 @@ Guest IP observations are not a configuration manager: DHCP addresses are not co
 | `UNKNOWN` | Insufficient evidence to compare the field |
 | `SKIPPED` | No applicable supported comparison |
 | `DHCP` | Dynamic IP configured; observed address is informational only |
+| `DIFFERENT` | Informational native Live vs Persistent difference; not a mismatch |
 
-Drift JSON has `mode: "drift"`, `vms[].drift[]` (`field`, `scope`, `configured`, `observed`, `status`, optional `note`), `errors`, `summary`, and `exit_code`. Exit codes: **0** no proven mismatch or execution error; **1** mismatch; **2** CLI/dependency/inspection error (takes precedence); **3** strict mode with unknown fields or no managed VMs, without mismatch/error; **130** interrupted. Exit 0 is not certification of all configuration. Reports contain names, IPs and paths; handle accordingly.
+Drift JSON uses `schema_version: 2` (adds `record_version` for managed reports and `DIFFERENT` to the summary). It has `mode: "drift"`, `vms[].drift[]` (`field`, `scope`, `configured`, `observed`, `status`, optional `note`), `errors`, `summary`, and `exit_code`. Exit codes: **0** no proven mismatch or execution error; **1** mismatch; **2** CLI/dependency/inspection error (takes precedence); **3** strict mode with unknown fields or no managed VMs, without mismatch/error; **130** interrupted. Exit 0 is not certification of all configuration. Reports contain names, IPs and paths; handle accordingly.
 
 No write, FITRIM, QMP, guest-exec, automatic reconciliation, lock acquisition or additional service is performed in drift mode. The result is a best-effort, point-in-time inspection, not an atomic snapshot: avoid running during create/reinstall/restore or external modifications; rerun after they finish. Use `virsh`, guest tools or `kvm-vm-ip` to make intentional changes, then reconcile the saved definition explicitly. Do not blindly overwrite it based on runtime observations.
+
+### Native provisioning records (v3 development preview)
+
+For state v2, the checker uses the UUID-bound ownership record and the matching
+provisioning YAML, never a leftover effective definition. It loads the matching
+installed `kvm-vm` core (or administrator-controlled absolute `KVM_VM_CORE`)
+only for native records. State v1 and v2 can be audited together. Normal host/TRIM
+mode remains standalone. The v3 production activation gate is still closed; do
+not install staged migration records as live files.
+
+Native checks cover domain UUID/name, managed disk source or visible backing
+chain, seed attachment and owned host paths, primary NIC binding, static IP
+address/prefix, host `meta-data` instance identity and `network-config` compared
+to the policy renderer. Hardware is no longer compared to a YAML copy. Selected
+live and persistent hardware values (CPU count, memory allocation, machine,
+primary NIC attachment and device counts) are informational `DIFFERENT` when
+unequal. Extra devices and storage expansion alone are not configuration errors.
+A missing/invalid policy is an inspection error, not permission to use legacy data.
+
+The native seed check only compares host-side generated files; the ISO contents
+and live media inode are not read and remain `UNKNOWN`, so `--strict` can return
+3 even for an otherwise matching native VM. The report does not prove guest
+persistence, DNS/gateway reachability or complete hardware equivalence. Scope and
+status are explicit in JSON. No auto-fix or new service is introduced.
 
 ## Command-line reference
 
@@ -187,6 +212,7 @@ No write, FITRIM, QMP, guest-exec, automatic reconciliation, lock acquisition or
 | `--uri URI` | `qemu:///system` (default) or `qemu:///session`; local connections only |
 | `--drift` | Separate read-only configuration drift report |
 | `--state-dir PATH` | State directory for drift mode; defaults to `KVM_VM_STATE_DIR` or `/var/lib/kvm-vm/state` |
+| `--provisioning-dir PATH` | Native policy directory; defaults to `KVM_VM_PROVISIONING_DIR` or `/etc/kvm-vm/provisioning` |
 | `--no-guest` | Skip read-only Guest Agent IP query in drift mode |
 | `--disk TARGET` | Filter one disk target, e.g. `vda`; exactly one explicit VM required |
 | `--watch SECONDS` | Positive observation duration; one running VM required |
