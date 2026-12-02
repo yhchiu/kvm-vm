@@ -61,6 +61,9 @@ and state v1 archived before `migrate activate`.
   1.9.15 package does not write them. 2.55 does.
 - Native drift reports seed ISO contents as `UNKNOWN`.
 - Macvtap still cannot be reached from the host that owns the parent NIC.
+- When NetworkManager takes over a NIC, the link-local address can remain
+  while its interface identifier changes. The verified-address line lists
+  only addresses that are no longer tentative.
 - Same-host native restore will not overwrite an existing disk, seed,
   provisioning file, state file, or migration stage.
 - A sealed copy that loses file timestamps is refused before any disk is

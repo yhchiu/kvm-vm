@@ -106,6 +106,13 @@ reported the backend, verified the new address, and kept the instance ID and
 the `user-data` and `meta-data` hashes. That NetworkManager profile set IPv6
 to disabled, so link-local was not kept. Debian's NetworkManager ifupdown
 plugin leaves a NIC unmanaged while `/etc/network/interfaces` still names it.
+A later disposable guest started with static IPv4 and static IPv6. Changing
+one family on netplan kept the other family and link-local, including across
+an ACPI shutdown and start. ifupdown kept both during an IPv4 change.
+NetworkManager kept the static IPv6 address; link-local remained, but its
+interface identifier changed, and the verified-address line omitted IPv6 while
+duplicate-address detection was still tentative. `--no-seed-update` left the
+seed hashes unchanged. `--config-only` did not change the running addresses.
 Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
