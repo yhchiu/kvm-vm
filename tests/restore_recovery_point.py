@@ -102,6 +102,40 @@ def retarget_domain_xml(xml_text, *, name, disk, seed, machine, emulator, old_di
     return rendered
 
 
+def without_watchdogs(xml_text):
+    """Return XML without watchdog devices, and the models that were removed.
+
+    Libvirt 11 can add an itco watchdog that libvirt 9 refuses to define.
+    The caller decides whether the destination actually rejected it.
+    """
+    root = ET.fromstring(xml_text)
+    devices = root.find("devices")
+    removed = []
+    if devices is not None:
+        for item in list(devices.findall("watchdog")):
+            removed.append(item.get("model") or "")
+            devices.remove(item)
+    return ET.tostring(root, encoding="unicode"), removed
+
+
+def define_restored_domain(xml_path):
+    """Define a restored domain, dropping a watchdog the destination cannot name."""
+    try:
+        virsh("define", str(xml_path))
+        return
+    except subprocess.CalledProcessError as exc:
+        detail = ((exc.stderr or "") + "\n" + (exc.stdout or "")).lower()
+        if "unknown watchdog model" not in detail:
+            raise
+    rewritten, removed = without_watchdogs(xml_path.read_text(encoding="utf-8"))
+    if not removed:
+        raise RuntimeError("Destination rejected a watchdog, but the domain XML has none")
+    xml_path.write_text(rewritten, encoding="utf-8")
+    print("WARNING: destination libvirt rejected watchdog model %s; defining without it"
+          % ",".join(removed), flush=True)
+    virsh("define", str(xml_path))
+
+
 def run(*args, check=True, capture=True):
     return subprocess.run(args, check=check, text=True,
                           capture_output=capture).stdout if capture else subprocess.run(args, check=check)
@@ -382,9 +416,14 @@ def main():
     if info.get("format") != "qcow2" or "backing-filename" in info:
         raise RuntimeError("Restored disk is not a standalone qcow2")
     run("qemu-img", "check", str(files[0]))
+    # umask 077 would leave these directories untraversable by the QEMU user.
     disk_dir.mkdir(parents=True, exist_ok=True)
+    disk_dir.chmod(0o755)
     shutil.move(str(files[0]), str(disk))
+    cloud_dir.parent.mkdir(parents=True, exist_ok=True)
+    cloud_dir.parent.chmod(0o755)
     shutil.copytree(management / "cloud", cloud_dir, copy_function=shutil.copy2)
+    cloud_dir.chmod(0o755)
     state = json.loads((management / "state.json").read_text())
     old_disk, old_cloud, old_seed = state["disk"], state["cloud_dir"], state["seed"]
     state.update(definition=str(paths["definition"]), disk=str(disk),
@@ -405,7 +444,7 @@ def main():
     work = recovery.parent / ("work-%s-%s" % (name, "single" if args.single else args.point))
     work.mkdir(exist_ok=True)
     (work / "domain.xml").write_text(xml, encoding="utf-8")
-    virsh("define", str(work / "domain.xml"))
+    define_restored_domain(work / "domain.xml")
     defined = ET.fromstring(virsh("dumpxml", "--inactive", name))
     return verify_restored_guest(args, management, expected_file, config, defined, restore_seconds, native=False)
 

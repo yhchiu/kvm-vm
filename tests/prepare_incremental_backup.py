@@ -94,7 +94,7 @@ def backup_point(name, point, backup, socket_template, log):
     command = ["virtnbdbackup", "-d", name, "-l", level, "-o", str(backup)]
     if socket_template:
         socket = Path(socket_template.format(id=run("virsh", "domid", name).strip(),
-                                             name20=name[:20], n=point))
+                                             name=name, name20=name[:20], n=point))
         if socket.exists() or not socket.parent.is_dir():
             raise RuntimeError("Socket must be absent inside an existing permitted directory")
         command.extend(["-f", str(socket)])
@@ -256,7 +256,7 @@ def invalid_state_drill(name, key, recovery, root, socket_template):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket-template",
-                        help="Permitted socket path with {id}, {name20} and {n} placeholders")
+                        help="Permitted socket path; {id}, {name}, {name20} and {n} are replaced")
     parser.add_argument("--invalid-state-drill", action="store_true",
                         help="After recording the points, exercise invalid tracking and damaged history on copies")
     args = parser.parse_args()

@@ -30,7 +30,7 @@ def yaml_policy(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--socket-template", help="Optional permitted socket path with {id} and {name20} placeholders")
+    parser.add_argument("--socket-template", help="Optional permitted socket path; {id}, {name} and {name20} are replaced")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise RuntimeError("Run on the authorized Linux/KVM host as root")
@@ -90,7 +90,7 @@ def main():
     start = time.monotonic()
     backup_command = ["virtnbdbackup", "-d", name, "-l", "full", "-o", str(recovery / "backup")]
     if args.socket_template:
-        socket = args.socket_template.format(id=run("virsh", "domid", name).strip(), name20=name[:20])
+        socket = args.socket_template.format(id=run("virsh", "domid", name).strip(), name=name, name20=name[:20])
         if Path(socket).exists() or not Path(socket).parent.is_dir():
             raise RuntimeError("Socket must be absent inside an existing permitted directory")
         backup_command.extend(["-f", socket])

@@ -235,3 +235,35 @@ def test_legacy_restore_refuses_native_destination(tmp_path):
     (provisioning / "native.yaml").write_text("version: 1\n")
     with pytest.raises(RuntimeError, match="legacy-only"):
         restore.require_legacy_only_destination(state, provisioning)
+
+
+def test_define_drops_only_a_watchdog_the_destination_rejects(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "domain.xml"
+    path.write_text("<domain><name>web</name><devices>"
+                    "<watchdog model='itco' action='reset'/>"
+                    "<emulator>/usr/bin/qemu-system-x86_64</emulator></devices></domain>")
+    calls = []
+
+    def fake_virsh(*args, check=True):
+        calls.append(args)
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(
+                1, args, stderr="error: unsupported configuration: unknown watchdog model 'itco'\n")
+        return ""
+
+    monkeypatch.setattr(restore, "virsh", fake_virsh)
+    restore.define_restored_domain(path)
+    assert "watchdog" not in path.read_text()
+    assert "emulator" in path.read_text()
+    assert len(calls) == 2
+    assert "itco" in capsys.readouterr().out
+
+    path.write_text("<domain><devices><watchdog model='itco'/></devices></domain>")
+
+    def other_error(*args, check=True):
+        raise subprocess.CalledProcessError(1, args, stderr="error: something else\n")
+
+    monkeypatch.setattr(restore, "virsh", other_error)
+    with pytest.raises(subprocess.CalledProcessError):
+        restore.define_restored_domain(path)
+    assert "watchdog" in path.read_text()
