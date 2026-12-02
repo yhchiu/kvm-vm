@@ -128,7 +128,7 @@ production tree and keeps the gate off.
 | Install and upgrade | Passed. v2.1.0 install, then two current installs, left provisioning, state, and definitions byte-for-byte unchanged. A custom prefix kept an administrator file. Provisioning mode was `0700`. |
 | Bridge static IPv4 and IPv6 | Passed on an isolated bridge using documentation addresses `192.0.2.0/24` and `2001:db8:0:2::/64`. Changing IPv4 did not change the instance ID. Adding IPv6 kept IPv4 and link-local. Both addresses survived a reboot. A conflicting host address was refused and created no domain. |
 | Snapshot | Blocked. This host's libvirt is 9.0.0. The product floor is 9.9. |
-| Macvtap live guest | Not tested. The management NIC was not used as a parent. |
+| Macvtap create and saved policy | Partial. A shut-off VM on the second, unplugged Ethernet port had one `direct` NIC in bridge mode. A dummy parent and a down parent were refused. `--config-only` changed the saved address and kept the instance ID. The guest was not booted, so runtime traffic was not verified. |
 
 ## Limitations that remain
 
@@ -152,6 +152,9 @@ was verified on this host.
 - An isolated bridge has no apt route, so cloud-init cannot install
   `qemu-guest-agent` there. The IP tool then has no agent until the package
   is installed another way. A connected bridge is not affected by that.
+- Macvtap on this host was limited to a shut-off domain on an unplugged
+  second port. Guest addresses, reboot persistence, and guest-agent updates
+  were not observed. Do not attach that test to the management NIC.
 - The historical host-audit warning that live and persistent machine or disk
   settings differ was not given a separate root cause. Compared machine type
   and disk paths matched during later checks.
@@ -179,7 +182,7 @@ assertions were not lowered.
 Section 18 of the acceptance task is not satisfied:
 
 - Snapshot acceptance did not run on this host.
-- Macvtap was not live-tested in this phase.
+- Macvtap runtime traffic was not verified. The only unused physical port has no carrier, and macvtap cannot hairpin to the host. The management NIC was not used.
 - Release notes and the final acceptance report are not finished.
 - The production gate is still off, by design, until those gaps are closed
   or explicitly accepted as documented limitations that do not affect the
