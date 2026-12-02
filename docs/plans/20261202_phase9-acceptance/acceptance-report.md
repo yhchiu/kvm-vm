@@ -65,6 +65,10 @@ SSH is the one to trust.
 
 - A corrupted virtnbdbackup checksum is rejected. The good sealed set still
   verifies.
+- Copies of that set are also refused: a missing data checksum, a changed
+  sealed checksum, a management bundle whose own digest no longer matches,
+  and a backup domain UUID that does not match the management bundle.
+  The original set still verifies, and no domain was created.
 - Legacy acceptance restore refuses a native set instead of raising
   `FileNotFoundError`.
 - Creating a VM on the bridge address of the host is refused before a
