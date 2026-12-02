@@ -131,6 +131,7 @@ production tree and keeps the gate off.
 | NAT pin, forward, exporter, identity | Passed. The exporter listened on `127.0.0.1` only. |
 | Install and upgrade | Passed. v2.1.0 install, then two current installs, left provisioning, state, and definitions byte-for-byte unchanged. A custom prefix kept an administrator file. Provisioning mode was `0700`. |
 | Bridge static IPv4 and IPv6 | Passed on an isolated bridge using documentation addresses `192.0.2.0/24` and `2001:db8:0:2::/64`. Changing IPv4 did not change the instance ID. Adding IPv6 kept IPv4 and link-local. Both addresses survived a reboot. A conflicting host address was refused and created no domain. |
+| Debian 12 ifupdown and NetworkManager | Passed for a static IPv4 change on an isolated bridge. The image's own backend was netplan; a dry-run named it and did not change provisioning. A simple ifupdown file then reported `ifupdown` and verified the new address. One active NetworkManager Ethernet profile then reported `NetworkManager` and verified the next address. The instance ID and the `user-data` and `meta-data` hashes stayed the same. The test profile set IPv6 to disabled, so link-local was gone afterward. Debian's ifupdown plugin leaves a NIC unmanaged while it remains in `/etc/network/interfaces`; the stanza was moved aside before the profile could activate. The guest and bridge were deleted. NetworkManager was not installed on the host. |
 | Snapshot | Passed after upgrading this host from libvirt 9.0.0 to 11.3.0. QEMU stayed 7.2.22. Native create, rollback, and delete. Two disks are refused. Legacy state v1 create, rollback, delete, and offline create passed. Live delete after a later boot was refused without changing the recovery point. |
 | Macvtap create and saved policy | Partial. A shut-off VM on the second, unplugged Ethernet port had one `direct` NIC in bridge mode. A dummy parent and a down parent were refused. `--config-only` changed the saved address and kept the instance ID. A later boot could not pass traffic: the port has no carrier, and a macvlan on it stays `LOWERLAYERDOWN`. |
 
@@ -163,7 +164,10 @@ was verified on this host.
 - `domifaddr` can list a stale DHCP lease before the address that answers.
 - An isolated bridge has no apt route, so cloud-init cannot install
   `qemu-guest-agent` there. The IP tool then has no agent until the package
-  is installed another way. A connected bridge is not affected by that.
+  is installed another way. A later run installed that package from
+  downloaded files, without adding host NAT, and then changed the address
+  through ifupdown and NetworkManager. A connected bridge is not affected
+  by the missing route.
 - Macvtap on this host was limited to a shut-off domain on an unplugged
   second port. Guest addresses, reboot persistence, and guest-agent updates
   were not observed. Do not attach that test to the management NIC.

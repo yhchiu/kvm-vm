@@ -56,7 +56,19 @@ macvtap guests were deleted.
 | Rocky Linux 9 | Cross-OS reinstall | libvirt NAT, hardware kept | Passed |
 | Debian 12 | Static IPv4, then add IPv6, reboot | Isolated bridge, netplan | Passed |
 | Debian 12 | Macvtap create and config-only address change | Unplugged second port, guest shut off | Partial |
-| NetworkManager, ifupdown | Guest IP tool | Not run on this host | Not tested |
+| Debian 12 | ifupdown, then NetworkManager, static IPv4 | Isolated bridge | Passed |
+
+The Debian 12 image on that bridge started on netplan. A dry-run named
+that backend and did not change provisioning. The same disposable guest
+was then given a simple ifupdown file and, after that, one NetworkManager
+Ethernet profile. Each live change reported its backend, verified the new
+static address, kept the instance ID, and left the `user-data` and
+`meta-data` hashes unchanged. The NetworkManager profile used for this
+run set IPv6 to disabled, so the link-local address was not kept.
+Debian's NetworkManager ifupdown plugin also leaves a NIC unmanaged while
+`/etc/network/interfaces` still names it; that stanza was moved aside
+before the profile could activate. The guest and the bridge were then
+deleted. NetworkManager was not installed on the host.
 
 `domifaddr` can list a stale DHCP lease first. The address that answers
 SSH is the one to trust.
@@ -160,7 +172,7 @@ are marked `e2e`.
 | Offline suite, gate off and on | Passed at `ecb4878` / `cd109d3`: 1305 passed, 4 skipped, 31 deselected. |
 | Migration, native lifecycle, reinstall | Passed on the lab host. |
 | Cross-OS reinstall of the four exercised families | Passed. |
-| Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. |
+| Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. Debian 12 ifupdown and NetworkManager each accepted one static IPv4 change on an isolated bridge. |
 | Snapshot | Passed on libvirt 11.3.0 and QEMU 7.2.22. Native single-disk create, rollback, and delete. Two disks are refused. Legacy state v1 create, rollback, delete, and an offline snapshot also passed. A live delete after that offline snapshot was refused and left the recovery point unchanged; shutdown and delete then kept the new guest file. Migration prepare was blocked while the snapshot existed. |
 | Backup and native restore | Passed with virtnbdbackup 2.55. Full and incremental checks both passed. The incremental stream was applied, and the earlier full point was reconstructed on its own; `qemu-img check` found no errors. The same sealed point was then restored on a second libvirt inside a nested KVM host. It came up shut off, with autostart disabled, and kept the original UUID, MAC, and instance id. After boot on that host's own NAT, SSH and the guest agent worked. The backup's marker file was present. Files written on the source after that backup were absent. The source guest was not modified, and the nested host was deleted afterward. |
 | Legacy restore compatibility | Passed on a clean nested host with the gate off, then migrated to native on that host. The acceptance script still refuses a destination that already has native provisioning or state. Libvirt 9 rejected an itco watchdog added by libvirt 11; the script defined the domain without that watchdog and warned. Disk and cloud directories were mode 0755. After an ACPI shutdown, prepare and activate published state v2 and kept the legacy backup. UUID and MAC stayed the same, and guest identity matched after the next boot. Both test guests were then deleted. |

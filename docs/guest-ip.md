@@ -98,8 +98,15 @@ settings. No background services, database or automatic drift reconciliation.
 Development implementation; offline tests are in `tests/test_guest_ip_tool.py`.
 Phase 9 verified Debian 12 netplan on an isolated bridge for static IPv4, added
 IPv6 without dropping IPv4 or link-local, and kept the instance ID across a
-reboot. Macvtap was checked only as a shut-off config-only update. NetworkManager
-and ifupdown were not part of that host run. See
+reboot. The same host later used another disposable Debian 12 guest on an
+isolated bridge. Its image backend was netplan. A dry-run named that backend
+and did not change provisioning. A simple ifupdown file and, after that, one
+NetworkManager Ethernet profile each accepted a static IPv4 change. The tool
+reported the backend, verified the new address, and kept the instance ID and
+the `user-data` and `meta-data` hashes. That NetworkManager profile set IPv6
+to disabled, so link-local was not kept. Debian's NetworkManager ifupdown
+plugin leaves a NIC unmanaged while `/etc/network/interfaces` still names it.
+Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
 References: [virsh change-media](https://libvirt.org/manpages/virsh.html#change-media),
