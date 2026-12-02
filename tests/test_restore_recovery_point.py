@@ -27,6 +27,21 @@ def test_restore_main_checks_the_chain_through_cli(tmp_path, monkeypatch, point,
     monkeypatch.setattr(restore.os, "geteuid", lambda: 0, raising=False)
     monkeypatch.setattr(restore.os, "umask", lambda mode: 0)
     monkeypatch.setenv("LC_ALL", "C")
+    # The chain check must not depend on other VMs already present on the host.
+    # Refusal of a native inventory is covered by test_legacy_restore_refuses_native_destination.
+    isolated_state = tmp_path / "state"
+    isolated_provisioning = tmp_path / "provisioning"
+    isolated_state.mkdir()
+    isolated_provisioning.mkdir()
+    monkeypatch.setenv("KVM_VM_PROVISIONING_DIR", str(isolated_provisioning))
+    real_paths = restore.managed_restore_paths
+
+    def isolated_paths(name):
+        paths = real_paths(name)
+        paths["state"] = isolated_state / (name + ".json")
+        return paths
+
+    monkeypatch.setattr(restore, "managed_restore_paths", isolated_paths)
     original = subprocess.run
     calls = []
 
