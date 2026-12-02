@@ -116,7 +116,11 @@ seed hashes unchanged. `--config-only` did not change the running addresses. Sta
 DHCP to static were checked with dnsmasq bound only to the isolated bridge.
 A changed static address was still in effect after native reinstall; a
 running guest must pass `--force`. The UUID and MAC stayed the same, and
-the reinstall received a new instance ID.
+the reinstall received a new instance ID. Making the cloud-init netplan
+file immutable caused the guest write and its rollback to fail. The
+running address, instance ID, provisioning file, and canonical seed
+hashes stayed unchanged, and the staged seed was kept until the guest
+was deleted.
 Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
