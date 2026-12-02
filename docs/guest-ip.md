@@ -128,7 +128,11 @@ rewritten netplan file and in the guest routing table when the managed
 IPv4 address changed. Making the provisioning file immutable caused
 the save to fail after the guest already had the new address. Retrying
 the same command saved that provisioning and updated the seed. The
-`user-data` and `meta-data` hashes stayed the same.
+`user-data` and `meta-data` hashes stayed the same. While an external
+snapshot was active, `set` exited before printing a guest backend. The
+overlay was the active disk, so the owned disk could not be uniquely
+verified. The address, instance ID, provisioning file, and canonical
+seed hashes stayed unchanged.
 Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 

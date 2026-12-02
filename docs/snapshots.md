@@ -199,6 +199,9 @@ single rename, so an interruption never leaves part of it behind.
 `create`, `clone`, `reinstall` and `delete`. `clone`, `reinstall` and `delete`
 (including `--keep-storage`) refuse a VM that has a Snapshot or an incomplete
 Snapshot operation. Delete the Snapshot first; that keeps the current data.
+`kvm-vm-ip set` also stops before changing the guest. While the overlay is
+the active disk, that check reports that the owned disk cannot be uniquely
+verified.
 
 Direct tools do not take the lock. While kvm-vm creates or deletes a Snapshot,
 do not run `virsh snapshot-*`, `blockcommit`, `blockcopy`, `blockpull`,
