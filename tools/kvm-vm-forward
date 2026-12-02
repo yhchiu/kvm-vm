@@ -635,6 +635,18 @@ def load_all_configs() -> Dict[str, VMForwardConfig]:
     return configs
 
 
+def revert_saved_forward(vm: str, path: Path, previous: Optional[VMForwardConfig],
+                         configs: Dict[str, VMForwardConfig]) -> None:
+    """Drop a config that was saved before live rules failed to apply."""
+    if previous is None:
+        path.unlink(missing_ok=True)
+        configs.pop(vm, None)
+    else:
+        save_vm_config(previous)
+        configs[vm] = previous
+    sync_hook_files(configs)
+
+
 def save_vm_config(cfg: VMForwardConfig) -> Path:
     path = vm_config_path(cfg.vm)
     content = yaml.safe_dump(cfg.to_dict(), sort_keys=False, allow_unicode=False)
@@ -1489,6 +1501,18 @@ def check_host_firewall_coexistence() -> List[CheckItem]:
 # iptables rule & libvirt hook generation
 # ---------------------------------------------------------------------------
 
+def forward_filter_match() -> List[str]:
+    """Accept only DNATed flows.
+
+    iptables 1.8.9 rejects --ctstatus DNAT. A second --ctstate DNAT match
+    requires that bit and is accepted by that release.
+    """
+    return [
+        "-m", "conntrack", "--ctstate", "NEW,ESTABLISHED,RELATED",
+        "-m", "conntrack", "--ctstate", "DNAT",
+    ]
+
+
 def build_vm_iptables_rules(cfg: VMForwardConfig) -> Tuple[List[List[str]], List[List[str]]]:
     """Build exact per-VM iptables args for nat chain and filter chain.
 
@@ -1524,8 +1548,7 @@ def build_vm_iptables_rules(cfg: VMForwardConfig) -> Tuple[List[List[str]], List
                 flt_args = (
                     ["-s", cidr, "-d", f"{cfg.guest_ip}/32"] + flt_in
                     + ["-o", cfg.bridge, "-p", rule.protocol, "--dport", g_dport,
-                       "-m", "conntrack", "--ctstate", "NEW,ESTABLISHED,RELATED",
-                       "--ctstatus", "DNAT", "-j", "ACCEPT"]
+                       *forward_filter_match(), "-j", "ACCEPT"]
                 )
                 t = tuple(flt_args)
                 if t not in flt_seen:
@@ -1554,8 +1577,7 @@ def build_vm_iptables_rules(cfg: VMForwardConfig) -> Tuple[List[List[str]], List
             flt_args = (
                 ["-d", f"{cfg.guest_ip}/32"] + flt_in
                 + ["-o", cfg.bridge, "-p", rule.protocol, "--dport", g_dport,
-                   "-m", "conntrack", "--ctstate", "NEW,ESTABLISHED,RELATED",
-                   "--ctstatus", "DNAT", "-j", "ACCEPT"]
+                   *forward_filter_match(), "-j", "ACCEPT"]
             )
             t = tuple(flt_args)
             if t not in flt_seen:
@@ -2197,12 +2219,12 @@ def cmd_set(args: argparse.Namespace) -> int:
             return 0
 
         configs = load_all_configs()
-        existed = cfg.vm in configs
+        previous = configs.get(cfg.vm)
         configs[cfg.vm] = cfg
         path = save_vm_config(cfg)
         created_hook, _ = sync_hook_files(configs)
 
-        verb = "Updated" if existed else "Saved"
+        verb = "Updated" if previous is not None else "Saved"
         print(f"{verb} forwarding rules for '{cfg.vm}' -> {path}")
 
         if args.no_apply:
@@ -2213,19 +2235,26 @@ def cmd_set(args: argparse.Namespace) -> int:
                     "to apply immediately, or manually restart the VM for the hook to take effect."
                 )
         else:
-            if cfg.enabled and vm_info.state == "running":
-                apply_live_vm_rules(cfg)
-                print(f"Applied live iptables rules for running VM '{cfg.vm}' (no VM reboot required).")
-            else:
+            try:
+                if cfg.enabled and vm_info.state == "running":
+                    apply_live_vm_rules(cfg)
+                    print(f"Applied live iptables rules for running VM '{cfg.vm}' (no VM reboot required).")
+                else:
+                    remove_live_vm_rules(cfg.vm)
+                    cleanup_live_empty_top_chains()
+                    if not cfg.enabled:
+                        print(f"VM '{cfg.vm}' forwarding rules are disabled; live iptables rules removed.")
+                    else:
+                        print(
+                            f"VM '{cfg.vm}' is currently '{vm_info.state}'; hook is ready and rules will "
+                            "activate automatically on next VM start (kvm-vm-forward does not start VMs)."
+                        )
+            except Exception:
                 remove_live_vm_rules(cfg.vm)
                 cleanup_live_empty_top_chains()
-                if not cfg.enabled:
-                    print(f"VM '{cfg.vm}' forwarding rules are disabled; live iptables rules removed.")
-                else:
-                    print(
-                        f"VM '{cfg.vm}' is currently '{vm_info.state}'; hook is ready and rules will "
-                        "activate automatically on next VM start (kvm-vm-forward does not start VMs)."
-                    )
+                revert_saved_forward(cfg.vm, path, previous, configs)
+                print(f"Rolled back forwarding rules for '{cfg.vm}' after apply failed.", file=sys.stderr)
+                raise
 
         if created_hook:
             print_first_hook_notice()

@@ -194,7 +194,7 @@ sudo kvm-vm-forward rebuild
 
 規則防護設計：
 - `nat` 表未指定 `listen_ip` 時，自動加上 `! -i <virbr> -m addrtype --dst-type LOCAL`，確保只轉送打到宿主機自身位址的外部封包，不會劫持其他 VM 的對外連線。
-- `filter/FORWARD` 規則加上 `-m conntrack --ctstatus DNAT`，只放行經過 DNAT 轉換的流量；`deny` 清單在 `nat` 鏈對應 DNAT 規則之前先執行 `-j RETURN`，阻斷該來源進入 VM。
+- `filter/FORWARD` 規則加上第二個 `-m conntrack --ctstate DNAT`，只放行經過 DNAT 轉換的流量。iptables 1.8.9 不接受 `--ctstatus DNAT`。`deny` 清單在 `nat` 鏈對應 DNAT 規則之前先執行 `-j RETURN`，阻斷該來源進入 VM。
 
 ### 不會主動重開機的提示時機
 

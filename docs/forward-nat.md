@@ -228,7 +228,7 @@ Rule safeguards:
 - When `listen_ip` is omitted, `PREROUTING` rules match
   `! -i <virbr> -m addrtype --dst-type LOCAL` so outbound traffic from VMs is
   never hijacked.
-- `FORWARD` rules match `-m conntrack --ctstatus DNAT` so only DNAT-translated
+- `FORWARD` rules match a second `-m conntrack --ctstate DNAT` so only DNAT-translated
   flows are accepted; `deny` entries emit `-j RETURN` in the VM's `nat` chain
   before the matching DNAT rule.
 

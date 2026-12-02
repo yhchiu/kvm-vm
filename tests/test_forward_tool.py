@@ -189,22 +189,41 @@ def test_build_vm_iptables_rules_ordering_and_semantics():
         "-p", "tcp", "--dport", "8000:8010",
         "-j", "DNAT", "--to-destination", "192.168.122.50",
     ]
-    # Filter rules match --ctstatus DNAT
-    assert "--ctstatus" in flt_rules[0] and "DNAT" in flt_rules[0]
+    # Filter rules require a DNATed flow. iptables 1.8.9 has no --ctstatus DNAT.
+    assert "--ctstatus" not in flt_rules[0]
+    assert flt_rules[0].count("--ctstate") == 2
+    assert "DNAT" in flt_rules[0]
     assert "--dport" in flt_rules[1] and "8000:8010" in flt_rules[1]
 
 
 def test_normalize_ipt_rule_line_handles_iptables_save_quirks():
     expected = (
         "-A KVMF_F_12345678 -s 203.0.113.10/32 -d 192.168.122.50/32 ! -i virbr0 -o virbr0 "
-        "-p tcp --dport 22 -m conntrack --ctstate NEW,ESTABLISHED,RELATED --ctstatus DNAT -j ACCEPT"
+        "-p tcp --dport 22 -m conntrack --ctstate NEW,ESTABLISHED,RELATED -m conntrack --ctstate DNAT -j ACCEPT"
     )
     # Real iptables -S inserts `-m tcp` and reorders ctstate flags
     live = (
         "-A KVMF_F_12345678 -s 203.0.113.10/32 -d 192.168.122.50/32 ! -i virbr0 -o virbr0 "
-        "-p tcp -m tcp --dport 22 -m conntrack --ctstate RELATED,ESTABLISHED,NEW --ctstatus DNAT -j ACCEPT"
+        "-p tcp -m tcp --dport 22 -m conntrack --ctstate RELATED,ESTABLISHED,NEW -m conntrack --ctstate DNAT -j ACCEPT"
     )
     assert fwd._normalize_ipt_rule_line(expected) == fwd._normalize_ipt_rule_line(live)
+
+
+def test_revert_saved_forward_removes_a_new_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("KVM_VM_FORWARD_DIR", str(tmp_path / "forwards"))
+    monkeypatch.setenv("KVM_VM_FORWARD_HOOK_DIR", str(tmp_path / "hooks"))
+    cfg = fwd.VMForwardConfig(
+        vm="web", enabled=True, network="default", bridge="virbr0", guest_ip="192.168.122.2",
+        rules=[fwd.ForwardRule("tcp", fwd.parse_port_range(2222), fwd.parse_port_range(22))],
+    )
+    path = fwd.save_vm_config(cfg)
+    configs = {"web": cfg}
+    fwd.sync_hook_files(configs)
+    assert path.is_file()
+    fwd.revert_saved_forward("web", path, None, configs)
+    assert not path.exists()
+    assert "web" not in configs
+    assert not (tmp_path / "hooks" / "qemu.d" / "kvm-vm-forward").exists()
 
 
 def test_rule_conflict_matrix():
