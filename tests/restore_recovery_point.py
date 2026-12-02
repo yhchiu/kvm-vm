@@ -28,6 +28,78 @@ import yaml
 KEY_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                "-o", "LogLevel=ERROR"]
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+
+
+def require_restore_name(name):
+    """A restore name is one path component, never a relative path."""
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        raise RuntimeError("Invalid restore name")
+    return name
+
+
+def managed_restore_paths(name):
+    name = require_restore_name(name)
+    disk_dir = Path("/var/lib/libvirt/images/vm")
+    cloud_root = Path("/var/lib/libvirt/images/cloud-init")
+    definition_dir = Path("/etc/kvm-vm/definitions")
+    state_dir = Path("/var/lib/kvm-vm/state")
+    paths = {
+        "disk": disk_dir / (name + ".qcow2"),
+        "cloud": cloud_root / name,
+        "definition": definition_dir / (name + ".yaml"),
+        "state": state_dir / (name + ".json"),
+    }
+    for path, root in (
+        (paths["disk"], disk_dir),
+        (paths["cloud"], cloud_root),
+        (paths["definition"], definition_dir),
+        (paths["state"], state_dir),
+    ):
+        if ".." in path.parts:
+            raise RuntimeError("Restore path escapes its managed directory: " + str(path))
+        try:
+            path.relative_to(root)
+        except ValueError as exc:
+            raise RuntimeError("Restore path escapes its managed directory: " + str(path)) from exc
+    return paths
+
+
+def retarget_domain_xml(xml_text, *, name, disk, seed, machine, emulator, old_disk, old_seed):
+    """Rewrite only the system disk, seed, machine type and emulator.
+
+    String replacement would also change a data disk when the old disk value
+    is a prefix of that path, and a name containing a quote could leave the
+    file attribute.
+    """
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise RuntimeError("Backup domain XML is not well formed") from exc
+    if root.findtext("name") != name:
+        raise RuntimeError("Restore name does not match the backup domain name")
+    system = [item for item in root.findall("./devices/disk[@device='disk']")
+              if item.find("source") is not None and item.find("source").get("file") == old_disk]
+    if len(system) != 1:
+        raise RuntimeError("Backup XML does not contain exactly one system disk path")
+    system[0].find("source").set("file", str(disk))
+    seeds = [item for item in root.findall("./devices/disk[@device='cdrom']")
+             if item.find("source") is not None and item.find("source").get("file") == old_seed]
+    if len(seeds) != 1:
+        raise RuntimeError("Backup XML does not contain exactly one seed path")
+    seeds[0].find("source").set("file", str(seed))
+    os_type = root.find("./os/type")
+    emulator_node = root.find("./devices/emulator")
+    if os_type is None or emulator_node is None:
+        raise RuntimeError("Backup XML is missing its machine type or emulator")
+    os_type.set("machine", machine)
+    emulator_node.text = emulator
+    rendered = ET.tostring(root, encoding="unicode")
+    if old_disk != str(disk) and old_disk in rendered:
+        raise RuntimeError("Source disk path remains in the domain XML: " + old_disk)
+    if old_seed != str(seed) and old_seed in rendered:
+        raise RuntimeError("Source seed path remains in the domain XML: " + old_seed)
+    return rendered
 
 
 def run(*args, check=True, capture=True):
@@ -230,7 +302,7 @@ def main():
         raise RuntimeError("--allow-ip-conflict requires --no-start so the restored VM does not boot with a duplicate IP")
     os.environ["LC_ALL"] = "C"
     os.umask(0o077)
-    recovery, name = args.set, args.name
+    recovery, name = args.set, require_restore_name(args.name)
     sums = subprocess.run(["sha256sum", "-c", "--quiet", "SHA256SUMS"], cwd=recovery, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if sums.returncode != 0:
@@ -267,11 +339,14 @@ def main():
         raise RuntimeError("Legacy recovery set: restore as v1 and migrate separately")
     if virsh("domstate", name, check=False).strip() or Path("/var/lib/kvm-vm/state/%s.json" % name).exists():
         raise RuntimeError("Name conflict on destination: " + name)
-    disk_dir, cloud_dir = Path("/var/lib/libvirt/images/vm"), Path("/var/lib/libvirt/images/cloud-init") / name
-    definition_dir, state_dir = Path("/etc/kvm-vm/definitions"), Path("/var/lib/kvm-vm/state")
+    paths = managed_restore_paths(name)
+    disk, cloud_dir = paths["disk"], paths["cloud"]
+    disk_dir, definition_dir, state_dir = disk.parent, paths["definition"].parent, paths["state"].parent
     require_legacy_only_destination(state_dir, Path(os.environ.get("KVM_VM_PROVISIONING_DIR", "/etc/kvm-vm/provisioning")))
-    disk, restored = disk_dir / (name + ".qcow2"), Path("/var/lib/libvirt/images/restored-" + name)
-    for path in (disk, cloud_dir, restored, definition_dir / (name + ".yaml")):
+    restored = Path("/var/lib/libvirt/images") / ("restored-" + name)
+    if ".." in restored.parts or restored.parent != Path("/var/lib/libvirt/images"):
+        raise RuntimeError("Restore work directory escapes /var/lib/libvirt/images")
+    for path in (disk, cloud_dir, restored, paths["definition"]):
         if path.exists():
             raise RuntimeError("Destination path conflict: " + str(path))
     check_destination_conflicts(name, management, definition_dir, allow_ip_conflict=args.allow_ip_conflict)
@@ -293,17 +368,18 @@ def main():
     shutil.copytree(management / "cloud", cloud_dir, copy_function=shutil.copy2)
     state = json.loads((management / "state.json").read_text())
     old_disk, old_cloud, old_seed = state["disk"], state["cloud_dir"], state["seed"]
-    state.update(definition=str(definition_dir / (name + ".yaml")), disk=str(disk),
+    state.update(definition=str(paths["definition"]), disk=str(disk),
                  cloud_dir=str(cloud_dir), seed=str(cloud_dir / "seed.img"))
     definition_dir.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(management / "effective.yaml", definition_dir / (name + ".yaml"))
-    (state_dir / (name + ".json")).write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    shutil.copy2(management / "effective.yaml", paths["definition"])
+    paths["state"].write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     machine, emulator = host_machine_and_emulator()
-    xml = (management / "domain.xml").read_text()
-    xml = xml.replace(old_disk, str(disk)).replace(old_seed, str(cloud_dir / "seed.img"))
-    xml = re.sub(r"(<type arch='x86_64' machine=')[^']+(')", lambda m: m.group(1) + machine + m.group(2), xml)
-    xml = re.sub(r"<emulator>[^<]*</emulator>", "<emulator>%s</emulator>" % emulator, xml)
+    xml = retarget_domain_xml(
+        (management / "domain.xml").read_text(),
+        name=name, disk=disk, seed=cloud_dir / "seed.img", machine=machine, emulator=emulator,
+        old_disk=old_disk, old_seed=old_seed,
+    )
     for leftover, current in ((old_disk, disk), (old_cloud, cloud_dir)):
         if leftover != str(current) and leftover in xml:
             raise RuntimeError("Source path remains in the domain XML: " + leftover)

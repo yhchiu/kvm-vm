@@ -33,6 +33,24 @@ natip = load_tool()
 # Pure unit tests
 # ---------------------------------------------------------------------------
 
+def test_run_turns_a_timeout_into_nat_error(monkeypatch):
+    def boom(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout", 30))
+
+    monkeypatch.setattr(natip.subprocess, "run", boom)
+    with pytest.raises(natip.NatIpError, match="timed out"):
+        natip.run(["virsh", "list"], timeout=5)
+
+
+def test_lock_release_keeps_a_successful_result(tmp_path, monkeypatch):
+    monkeypatch.setenv("KVM_VM_STATE_DIR", str(tmp_path))
+    with natip.nat_ip_lock():
+        (natip.state_dir() / ".lifecycle-lock" / "extra").write_text("held")
+        result = "saved"
+    assert result == "saved"
+    assert (tmp_path / ".lifecycle-lock" / "extra").read_text() == "held"
+
+
 def test_parse_ipv4_and_host_xml():
     ip = natip.parse_ipv4("192.168.122.50")
     assert str(ip) == "192.168.122.50"

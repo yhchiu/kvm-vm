@@ -34,6 +34,36 @@ fwd = load_tool()
 # Pure unit tests (parsing, rules, conflicts, normalization, hook rendering)
 # ---------------------------------------------------------------------------
 
+def test_run_turns_a_timeout_into_forward_error(monkeypatch):
+    def boom(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout", 30))
+
+    monkeypatch.setattr(fwd.subprocess, "run", boom)
+    with pytest.raises(fwd.ForwardError, match="timed out"):
+        fwd.run(["systemctl", "is-active", "firewalld"], timeout=5)
+
+
+def test_firewall_check_warns_when_systemctl_times_out(monkeypatch):
+    monkeypatch.setattr(fwd.shutil, "which", lambda name: "/bin/systemctl")
+
+    def boom(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=5)
+
+    monkeypatch.setattr(fwd.subprocess, "run", boom)
+    items = fwd.check_host_firewall_coexistence()
+    assert [item.status for item in items] == ["WARN", "WARN", "WARN"]
+    assert all("unknown" in item.message for item in items)
+
+
+def test_lock_release_keeps_a_successful_result(tmp_path, monkeypatch):
+    monkeypatch.setenv("KVM_VM_STATE_DIR", str(tmp_path))
+    with fwd.forward_lock():
+        (fwd.state_dir() / ".lifecycle-lock" / "extra").write_text("held")
+        result = "saved"
+    assert result == "saved"
+    assert (tmp_path / ".lifecycle-lock" / "extra").read_text() == "held"
+
+
 def test_parse_port_range_and_mapping():
     p80 = fwd.parse_port_range(80)
     assert p80.start == 80 and p80.end == 80 and p80.is_single

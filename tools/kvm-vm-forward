@@ -109,15 +109,18 @@ def libvirt_uri() -> str:
 def run(cmd: Sequence[str], *, check: bool = False, timeout: int = 30) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env["LC_ALL"] = "C"
-    proc = subprocess.run(
-        list(cmd),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-        timeout=timeout,
-        env=env,
-    )
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ForwardError(f"Command timed out after {timeout}s ({' '.join(cmd)})") from exc
     if check and proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
         raise ForwardError(f"Command failed ({' '.join(cmd)}): {detail}")
@@ -152,8 +155,11 @@ def forward_lock() -> Iterator[None]:
         (lock / "owner").write_text(f"pid={os.getpid()} command=kvm-vm-forward\n", encoding="utf-8")
         yield
     finally:
-        (lock / "owner").unlink(missing_ok=True)
-        lock.rmdir()
+        try:
+            (lock / "owner").unlink(missing_ok=True)
+            lock.rmdir()
+        except OSError as exc:
+            print(f"WARNING: lifecycle lock remains at {lock}; inspect it before removing it: {exc}", file=sys.stderr)
 
 
 def atomic_write_text(path: Path, content: str, mode: int) -> None:
@@ -1457,7 +1463,15 @@ def check_host_firewall_coexistence() -> List[CheckItem]:
     if shutil.which("systemctl") is None:
         return items
     for svc in ("firewalld", "ufw", "nftables"):
-        proc = run(["systemctl", "is-active", "--quiet", svc])
+        try:
+            proc = run(["systemctl", "is-active", "--quiet", svc], timeout=5)
+        except ForwardError:
+            items.append(CheckItem(
+                f"service_{svc}",
+                "WARN",
+                f"Could not query host service '{svc}' before the timeout; its firewall status is unknown.",
+            ))
+            continue
         if proc.returncode == 0:
             items.append(
                 CheckItem(
@@ -1932,8 +1946,12 @@ def forward_jump_before_libvirt() -> Tuple[bool, str]:
 
 def detect_daemon_restart_hint() -> str:
     if shutil.which("systemctl") is not None:
-        if run(["systemctl", "is-active", "--quiet", "virtqemud.socket"]).returncode == 0 or \
-           run(["systemctl", "is-active", "--quiet", "virtqemud.service"]).returncode == 0:
+        try:
+            socket_active = run(["systemctl", "is-active", "--quiet", "virtqemud.socket"], timeout=5).returncode == 0
+            service_active = run(["systemctl", "is-active", "--quiet", "virtqemud.service"], timeout=5).returncode == 0
+        except ForwardError:
+            socket_active = service_active = False
+        if socket_active or service_active:
             return "sudo systemctl restart virtqemud virtnetworkd"
     return "sudo systemctl restart libvirtd"
 

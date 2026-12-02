@@ -1620,6 +1620,38 @@ def download(url: str, dst: Path, *, retries: int = 2, timeout: int = 30) -> Non
     raise KVMError(f"Download failed after {retries} attempt(s): {last_exc}") from last_exc
 
 
+def url_cache_name(url: str) -> str:
+    """Name a cached download from the URL, never from its basename.
+
+    Two definitions can share a basename. Keying the cache by that name lets
+    one URL replace the image later distro creates reuse.
+    """
+    suffix = Path(urlparse(url).path).suffix.lower()
+    if suffix not in {".img", ".qcow2", ".raw"}:
+        suffix = ".img"
+    return hashlib.sha256(url.encode()).hexdigest()[:32] + suffix
+
+
+def stage_cached_download(url: str, cache_path: Path, expected_sha: Optional[str]) -> None:
+    """Download beside the cache and replace it only after the hash matches."""
+    if cache_path.is_symlink():
+        raise KVMError(f"Refusing to follow a symlink in the base image cache: {cache_path}")
+    incoming = cache_path.with_name(cache_path.name + ".incoming")
+    if incoming.exists() or incoming.is_symlink():
+        incoming.unlink()
+    try:
+        download(str(url), incoming)
+        if incoming.is_symlink() or not incoming.is_file():
+            raise KVMError(f"Download did not produce a regular file: {incoming}")
+        if expected_sha and sha256_file(incoming).lower() != str(expected_sha).lower():
+            raise KVMError(f"SHA256 mismatch for {cache_path}")
+        os.replace(incoming, cache_path)
+    except Exception:
+        if incoming.exists() or incoming.is_symlink():
+            incoming.unlink()
+        raise
+
+
 def acquire_base_image(cfg: Dict[str, Any], refresh: bool) -> Path:
     image = cfg["storage"]["image"]
     distro = image.get("distro")
@@ -1632,10 +1664,7 @@ def acquire_base_image(cfg: Dict[str, Any], refresh: bool) -> Path:
         url = meta["url"]
         cache_path = BASE_DIR / meta["cache"]
     elif url:
-        name = Path(urlparse(url).path).name
-        if not name:
-            name = hashlib.sha256(url.encode()).hexdigest()[:16] + ".qcow2"
-        cache_path = BASE_DIR / name
+        cache_path = BASE_DIR / url_cache_name(str(url))
     else:
         p = resolve_file_path(str(local_path)).resolve()
         if not p.is_file():
@@ -1646,8 +1675,8 @@ def acquire_base_image(cfg: Dict[str, Any], refresh: bool) -> Path:
         return p
 
     if refresh or not cache_path.exists():
-        download(str(url), cache_path)
-    if expected_sha and sha256_file(cache_path).lower() != str(expected_sha).lower():
+        stage_cached_download(str(url), cache_path, expected_sha)
+    elif expected_sha and sha256_file(cache_path).lower() != str(expected_sha).lower():
         raise KVMError(f"SHA256 mismatch for {cache_path}")
     qemu_img_info(cache_path)
     return cache_path
@@ -1670,10 +1699,7 @@ def local_base_image(cfg: Dict[str, Any]) -> Optional[Path]:
     if image.get("distro"):
         path = BASE_DIR / DISTROS[image["distro"]]["cache"]
     elif image.get("url"):
-        name = Path(urlparse(str(image["url"])).path).name
-        if not name:
-            name = hashlib.sha256(str(image["url"]).encode()).hexdigest()[:16] + ".qcow2"
-        path = BASE_DIR / name
+        path = BASE_DIR / url_cache_name(str(image["url"]))
     elif image.get("path"):
         path = resolve_file_path(str(image["path"]))
     else:
@@ -3445,11 +3471,15 @@ def image_backing_path(image: Path, info: Dict[str, Any]) -> Optional[Path]:
 def check_storage_dependents(name: str, disk: Path, state: Optional[Dict[str, Any]]) -> None:
     """Inspect defined domains and managed images; external tools must be quiescent."""
     protected = {disk.resolve()}
-    if state and state.get("seed"):
-        protected.add(Path(state["seed"]).resolve())
-    cloud_dirs = {CLOUD_DIR / name}
-    if state and state.get("cloud_dir"):
-        cloud_dirs.add(Path(state["cloud_dir"]))
+    # Only the canonical cloud tree is walked. A state path with ".." must not
+    # become a second tree that delete or reinstall treats as owned storage.
+    canonical_cloud = CLOUD_DIR / name
+    canonical_seed = canonical_cloud / "seed.img"
+    if state and state.get("seed") and Path(state["seed"]) == canonical_seed and ".." not in canonical_seed.parts:
+        protected.add(canonical_seed.resolve())
+    cloud_dirs = {canonical_cloud}
+    if state and state.get("cloud_dir") and Path(state["cloud_dir"]) == canonical_cloud and ".." not in canonical_cloud.parts:
+        cloud_dirs.add(canonical_cloud)
     for cloud in cloud_dirs:
         if cloud.exists():
             protected.update(p.resolve() for p in cloud.rglob("*") if p.is_file())
@@ -4191,6 +4221,81 @@ def undefine_domain(name: str, *, keep_nvram: bool = False) -> None:
         raise KVMError(f"virsh undefine failed:\n{p.stderr.strip()}\n{p2.stderr.strip()}")
 
 
+def require_vm_name(name: str) -> str:
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        raise KVMError(f"Invalid domain name: {name}")
+    return name
+
+
+def canonical_managed_paths(name: str) -> Dict[str, Path]:
+    """The only files delete and snapshot rollback may remove or replace."""
+    require_vm_name(name)
+    cloud = CLOUD_DIR / name
+    return {
+        "disk": VM_DIR / f"{name}.qcow2",
+        "cloud_dir": cloud,
+        "seed": cloud / "seed.img",
+        "definition": DEF_DIR / f"{name}.yaml",
+        "state": STATE_DIR / f"{name}.json",
+        "provisioning": PROVISIONING_DIR / f"{name}.yaml",
+    }
+
+
+def refuse_escaped_path(path: Path, root: Path) -> Path:
+    """Reject a path that is not a lexical child of root."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise KVMError(f"Refusing an unsafe managed path: {path}")
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise KVMError(f"Refusing a path outside {root}: {path}") from exc
+    return path
+
+
+def refuse_symlink_under(path: Path, root: Path) -> None:
+    """Reject a symlink at path or between root and path. Ancestors of root are the host's."""
+    relative = path.relative_to(root)
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise KVMError(f"Refusing to follow a symlink: {current}")
+
+
+def assert_recorded_managed_paths(name: str, state: Dict[str, Any]) -> Dict[str, Path]:
+    """Refuse storage deletion when state names anything except this VM's files."""
+    expected = canonical_managed_paths(name)
+    roots = {"disk": VM_DIR, "seed": CLOUD_DIR, "cloud_dir": CLOUD_DIR, "definition": DEF_DIR}
+    for key, root in roots.items():
+        value = state.get(key)
+        if not value:
+            continue
+        given = Path(value)
+        if given != expected[key]:
+            raise KVMError(f"Refusing to delete {name}: state {key} is not the managed path")
+        refuse_escaped_path(given, root)
+        if given.exists() or given.is_symlink():
+            refuse_symlink_under(given, root)
+    return expected
+
+
+def unlink_managed_file(path: Path, root: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    refuse_symlink_under(path, root)
+    if path.is_file():
+        path.unlink()
+
+
+def remove_managed_cloud_dir(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    refuse_symlink_under(path, CLOUD_DIR)
+    if not path.is_dir():
+        raise KVMError(f"Refusing to remove a cloud-init path that is not a directory: {path}")
+    shutil.rmtree(path)
+
+
 @lifecycle_exclusive
 def cmd_delete(args: argparse.Namespace) -> int:
     require_commands(["virsh", "qemu-img"])
@@ -4203,8 +4308,12 @@ def cmd_delete(args: argparse.Namespace) -> int:
     native = bool(state and state.get("version") == 2)
     if native:
         state, _, _ = native_lifecycle_context(name, state)
+    expected = assert_recorded_managed_paths(name, state) if state and not args.keep_storage else None
     check_recovery_metadata(name)
     current_disk = checked_domain_disk(name, state, keep_storage=args.keep_storage)
+    if expected is not None and (expected["disk"].exists() or expected["disk"].is_symlink()):
+        if expected["disk"].resolve() != current_disk:
+            raise KVMError(f"Refusing to delete {name}: domain disk is not the managed system disk")
     if not args.keep_storage:
         check_storage_dependents(name, current_disk, state)
     confirm_delete(name, args.yes)
@@ -4232,29 +4341,20 @@ def cmd_delete(args: argparse.Namespace) -> int:
     undefine_domain(state["uuid"] if native else name, keep_nvram=args.keep_storage)
 
     if state and not args.keep_storage:
-        # Delete only paths created/tracked by this tool. Never use --remove-all-storage,
-        # because the VM may have additional user-attached data disks.
-        for key in ("disk", "seed"):
-            value = state.get(key)
-            if value:
-                p = Path(value)
-                if p.exists() and (str(p).startswith(str(VM_DIR) + os.sep) or str(p).startswith(str(CLOUD_DIR) + os.sep)):
-                    p.unlink()
-                elif p.exists():
-                    log.warning(f"tracked {key} is outside managed directories; not deleting: {p}")
-        cdir = Path(state.get("cloud_dir", "")) if state.get("cloud_dir") else None
-        if cdir and cdir.exists() and str(cdir).startswith(str(CLOUD_DIR) + os.sep):
-            shutil.rmtree(cdir)
+        # Delete only this VM's canonical files. Never use --remove-all-storage,
+        # and never trust a state path that merely begins with a managed directory.
+        expected = assert_recorded_managed_paths(name, state)
+        if expected["disk"].exists() or expected["disk"].is_symlink():
+            if expected["disk"].resolve() != current_disk:
+                raise KVMError(f"Refusing to delete {name}: domain disk is not the managed system disk")
+        unlink_managed_file(expected["disk"], VM_DIR)
+        unlink_managed_file(expected["seed"], CLOUD_DIR)
+        remove_managed_cloud_dir(expected["cloud_dir"])
         if native:
-            (PROVISIONING_DIR / f"{name}.yaml").unlink()
-        d = state.get("definition")
-        if d:
-            dp = Path(d)
-            if dp.exists() and dp.parent == DEF_DIR:
-                dp.unlink()
-        sp = STATE_DIR / f"{name}.json"
-        if sp.exists():
-            sp.unlink()
+            unlink_managed_file(expected["provisioning"], PROVISIONING_DIR)
+        if state.get("definition"):
+            unlink_managed_file(expected["definition"], DEF_DIR)
+        unlink_managed_file(expected["state"], STATE_DIR)
     elif state:
         print("Storage kept; managed state/definition retained for audit/recovery.")
 
@@ -5141,8 +5241,39 @@ def cmd_snapshot_status(args: argparse.Namespace) -> int:
     return 0 if info["kind"] in ("none", "ready") else 1
 
 
+def managed_snapshot_overlay(name: str, snapshot: str) -> Path:
+    """Overlay files are only name.<snapshot>.qcow2 beside that VM's system disk."""
+    require_vm_name(name)
+    if not re.fullmatch(r"kvm-vm-[0-9]{8}T[0-9]{6}Z", snapshot or ""):
+        raise KVMError(f"Unexpected snapshot name for {name}")
+    return refuse_escaped_path(VM_DIR / f"{name}.{snapshot}.qcow2", VM_DIR)
+
+
+def recorded_managed_overlay(name: str, record: Dict[str, Any]) -> Optional[Path]:
+    """Return the overlay path when the record names this VM's own file."""
+    snapshot = record.get("snapshot")
+    recorded = record.get("overlay")
+    if not isinstance(snapshot, str) or not isinstance(recorded, str):
+        return None
+    try:
+        expected = managed_snapshot_overlay(name, snapshot)
+    except KVMError:
+        return None
+    if Path(recorded) != expected:
+        return None
+    return expected
+
+
 def remove_unreferenced_overlay(name: str, overlay: Path) -> bool:
     """Remove a leftover overlay only when no domain or managed image still uses it."""
+    if overlay.is_symlink() or ".." in overlay.parts:
+        raise KVMError(f"Refusing to remove an unsafe overlay path: {overlay}")
+    try:
+        overlay.relative_to(VM_DIR)
+    except ValueError as exc:
+        raise KVMError(f"Refusing to remove an overlay outside {VM_DIR}: {overlay}") from exc
+    if not overlay.is_file():
+        return True
     for other in virsh_names():
         if overlay.resolve() in domain_file_sources(other):
             return False
@@ -5223,7 +5354,9 @@ def cmd_snapshot_delete(args: argparse.Namespace) -> int:
                       or qemu_img_info(Path(base), shared=True).get("backing-filename")):
         raise KVMError(f"The Snapshot of {name} cannot be deleted in its current state; nothing was changed.\n"
                        + "\n".join(snapshot_report(name, info)))
-    overlay = Path(record["overlay"]) if record.get("overlay") else None
+    overlay = recorded_managed_overlay(name, record)
+    if merge and (overlay is None or overlay.is_symlink()):
+        raise KVMError(f"Refusing to delete the Snapshot of {name}: overlay is not the managed path")
     if merge:
         confirm_snapshot_delete(name, record["snapshot"], args.yes)
         running = is_running_state(domain_state(name))
@@ -5247,7 +5380,9 @@ def cmd_snapshot_delete(args: argparse.Namespace) -> int:
             apparmor = (" If the VM was started after the Snapshot was created on an AppArmor host, libvirt "
                         "cannot write the recovery-point disk while the VM runs (libvirt issue #806)." if running else "")
             raise KVMError(f"{record['problem']}\n" + SNAPSHOT_NEXT_STEP["deleting"].format(name=name) + apparmor) from exc
-    kept = bool(overlay and overlay.exists() and not remove_unreferenced_overlay(name, overlay))
+    if overlay is not None and overlay.is_symlink():
+        raise KVMError(f"Refusing to delete the Snapshot of {name}: overlay is a symlink")
+    kept = bool(overlay and (overlay.exists() or (overlay.is_symlink())) and not remove_unreferenced_overlay(name, overlay))
     remove_snapshot_record(name)
     if merge:
         print(f"Deleted Snapshot {record['snapshot']} of {name}; the current guest data is kept in {base}")
@@ -5334,32 +5469,66 @@ def restore_native_cloud_file(source: Path, target: Path) -> None:
         temp.unlink(missing_ok=True)
 
 
+def assert_legacy_rollback_targets(name: str, captured: Dict[str, Any]) -> None:
+    """Legacy rollback may replace only this VM's definition, state and cloud files."""
+    expected = canonical_managed_paths(name)
+    if not isinstance(captured, dict):
+        raise KVMError(f"Refusing rollback of {name}: captured state is not a record")
+    definition = captured.get("definition")
+    cloud_dir = captured.get("cloud_dir")
+    if not isinstance(definition, str) or Path(definition) != expected["definition"]:
+        raise KVMError(f"Refusing rollback of {name}: captured definition is not the managed path")
+    if not isinstance(cloud_dir, str) or Path(cloud_dir) != expected["cloud_dir"]:
+        raise KVMError(f"Refusing rollback of {name}: captured cloud directory is not the managed path")
+    refuse_escaped_path(expected["definition"], DEF_DIR)
+    refuse_escaped_path(expected["cloud_dir"], CLOUD_DIR)
+    refuse_escaped_path(expected["state"], STATE_DIR)
+    if expected["definition"].is_symlink() or not expected["definition"].is_file():
+        raise KVMError(f"Refusing rollback of {name}: definition is missing or a symlink")
+    if expected["cloud_dir"].is_symlink() or not expected["cloud_dir"].is_dir():
+        raise KVMError(f"Refusing rollback of {name}: cloud-init directory is missing or a symlink")
+
+
 def reinstate_snapshot_artifacts(name: str) -> None:
     """Put the captured definition, state manifest and cloud-init files back in place."""
     directory = snapshot_dir(name)
     captured = json.loads((directory / "state.json").read_text(encoding="utf-8"))
+    expected = canonical_managed_paths(name)
     if captured.get("version") == 2:
         validate_native_state(name, captured)
         replace_record_bytes(PROVISIONING_DIR / f"{name}.yaml",
                              native_policy_bytes(yaml_load(directory / "provisioning.yaml")))
     else:
-        replace_file(directory / "effective.yaml", Path(captured["definition"]))
+        assert_legacy_rollback_targets(name, captured)
+        replace_file(directory / "effective.yaml", expected["definition"])
     if captured.get("version") == 2:
         replace_record_bytes(STATE_DIR / f"{name}.json", native_state_bytes(captured))
     else:
-        replace_file(directory / "state.json", STATE_DIR / f"{name}.json")
+        replace_file(directory / "state.json", expected["state"])
     cloud = directory / "cloud"
     if cloud.is_dir() and captured.get("cloud_dir"):
+        target_root = Path(captured["cloud_dir"]) if captured.get("version") == 2 else expected["cloud_dir"]
+        if captured.get("version") != 2:
+            refuse_escaped_path(target_root, CLOUD_DIR)
         reinstated = []
         for source in sorted(cloud.rglob("*")):
-            if source.is_file():
-                target = Path(captured["cloud_dir"]) / source.relative_to(cloud)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if captured.get("version") == 2:
-                    restore_native_cloud_file(source, target)
-                else:
-                    replace_file(source, target)
-                reinstated.append(target)
+            if not source.is_file() and not source.is_symlink():
+                continue
+            relative = source.relative_to(cloud)
+            if ".." in relative.parts or source.is_symlink():
+                raise KVMError(f"Refusing to restore an unsafe snapshot file: {source}")
+            target = target_root / relative
+            try:
+                target.relative_to(target_root)
+            except ValueError as exc:
+                raise KVMError(f"Refusing to restore outside {target_root}: {target}") from exc
+            if captured.get("version") == 2:
+                restore_native_cloud_file(source, target)
+            else:
+                if target.is_symlink() or not target.is_file():
+                    raise KVMError(f"Refusing to create {target} during rollback")
+                replace_file(source, target)
+            reinstated.append(target)
         restore_selinux(reinstated)
 
 
@@ -5393,12 +5562,21 @@ def cmd_snapshot_rollback(args: argparse.Namespace) -> int:
         active = load_state(name)
         if native_cloud_file_set(Path(active["cloud_dir"])) != native_cloud_file_set(snapshot_dir(name) / "cloud"):
             raise KVMError("Native cloud-init file set changed; reconcile before snapshot rollback")
+    overlay = recorded_managed_overlay(name, record)
+    if overlay is None or overlay.is_symlink():
+        raise KVMError(f"Refusing rollback of {name}: snapshot overlay is not the managed path")
+    if record.get("management_version") != 2:
+        try:
+            captured_state = json.loads((snapshot_dir(name) / "state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise KVMError(f"Unreadable snapshot state for {name}") from exc
+        assert_legacy_rollback_targets(name, captured_state)
     checkpoints = backup_checkpoints(name)
     if checkpoints:
         raise KVMError(f"Backup checkpoints exist for {name} ({', '.join(checkpoints)}). They track changes made "
                        "after the Snapshot, which a rollback discards, so their Backup history cannot continue; "
                        "nothing was changed. " + retire_checkpoints_hint(name, checkpoints))
-    snapshot, overlay, base = record["snapshot"], Path(record["overlay"]), record["base"]
+    snapshot, base = record["snapshot"], record["base"]
     captured = ET.parse(snapshot_dir(name) / "domain.xml").getroot()
     captured_disks = captured.findall("./devices/disk[@device='disk']")
     if (len(captured_disks) != 1 or not same_path(captured_disks[0].find("source").get("file"), base)

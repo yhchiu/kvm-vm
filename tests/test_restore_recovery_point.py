@@ -132,6 +132,41 @@ def test_legacy_restore_refuses_native_management_before_hypervisor(tmp_path, mo
     assert len(calls) == 1
 
 
+def test_restore_name_cannot_escape_managed_directories():
+    with pytest.raises(RuntimeError, match="Invalid restore name"):
+        restore.require_restore_name("../../../../tmp/escaped")
+    with pytest.raises(RuntimeError, match="Invalid restore name"):
+        restore.require_restore_name("web';touch /tmp/pwned")
+
+
+def test_retarget_rewrites_only_the_matching_system_disk_and_seed():
+    xml = """<domain><name>web</name>
+      <os><type arch='x86_64' machine='pc-q35-7.2'>hvm</type></os>
+      <devices>
+        <emulator>/usr/bin/qemu-system-x86_64</emulator>
+        <disk type='file' device='disk'><source file='/var/lib/libvirt/images/vm/web.qcow2'/></disk>
+        <disk type='file' device='disk'><source file='/var/lib/libvirt/images/data.qcow2'/></disk>
+        <disk type='file' device='cdrom'><source file='/var/lib/libvirt/images/cloud-init/web/seed.img'/></disk>
+      </devices></domain>"""
+    disk = restore.Path("/var/lib/libvirt/images/vm/web.qcow2")
+    seed = restore.Path("/var/lib/libvirt/images/cloud-init/web/seed.img")
+    rendered = restore.retarget_domain_xml(
+        xml, name="web", disk=disk, seed=seed, machine="pc-q35-8.0", emulator="/usr/bin/qemu-system-x86_64",
+        old_disk="/var/lib/libvirt/images/vm/web.qcow2",
+        old_seed="/var/lib/libvirt/images/cloud-init/web/seed.img",
+    )
+    root = restore.ET.fromstring(rendered)
+    files = [item.get("file") for item in root.findall("./devices/disk/source")]
+    assert files == [str(disk), "/var/lib/libvirt/images/data.qcow2", str(seed)]
+    assert root.find("./os/type").get("machine") == "pc-q35-8.0"
+    with pytest.raises(RuntimeError, match="exactly one system disk"):
+        restore.retarget_domain_xml(
+            xml, name="web", disk=disk, seed=seed, machine="q35", emulator="/usr/bin/qemu-system-x86_64",
+            old_disk="/var/lib/libvirt/images/",
+            old_seed="/var/lib/libvirt/images/cloud-init/web/seed.img",
+        )
+
+
 def test_legacy_restore_refuses_native_destination(tmp_path):
     state = tmp_path / "state"
     provisioning = tmp_path / "provisioning"

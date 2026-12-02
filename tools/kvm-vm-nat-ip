@@ -64,15 +64,18 @@ def state_dir() -> Path:
 def run(cmd: Sequence[str], *, check: bool = False, timeout: int = 30) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env["LC_ALL"] = "C"
-    proc = subprocess.run(
-        list(cmd),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-        timeout=timeout,
-        env=env,
-    )
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise NatIpError(f"Command timed out after {timeout}s ({' '.join(cmd)})") from exc
     if check and proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
         raise NatIpError(f"Command failed ({' '.join(cmd)}): {detail}")
@@ -107,8 +110,11 @@ def nat_ip_lock() -> Iterator[None]:
         (lock / "owner").write_text(f"pid={os.getpid()} command=kvm-vm-nat-ip\n", encoding="utf-8")
         yield
     finally:
-        (lock / "owner").unlink(missing_ok=True)
-        lock.rmdir()
+        try:
+            (lock / "owner").unlink(missing_ok=True)
+            lock.rmdir()
+        except OSError as exc:
+            print(f"WARNING: lifecycle lock remains at {lock}; inspect it before removing it: {exc}", file=sys.stderr)
 
 
 def validate_vm_name(name: str) -> str:

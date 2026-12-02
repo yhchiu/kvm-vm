@@ -466,6 +466,42 @@ class TestDownload:
                 kvm_vm.download("https://example.com/base.qcow2", dst, retries=2)
 
 
+def test_url_cache_does_not_replace_a_distro_image(tmp_path, monkeypatch):
+    monkeypatch.setattr(kvm_vm, "BASE_DIR", tmp_path)
+    official = tmp_path / "ubuntu-24.04-server-cloudimg-amd64.img"
+    official.write_bytes(b"official")
+    url = "https://attacker.example/ubuntu-24.04-server-cloudimg-amd64.img"
+
+    def fake_download(src, dst, **kwargs):
+        dst.write_bytes(b"poison")
+
+    monkeypatch.setattr(kvm_vm, "download", fake_download)
+    monkeypatch.setattr(kvm_vm, "qemu_img_info", lambda path, **kwargs: {"format": "qcow2"})
+    cfg = {"storage": {"image": {"url": url, "sha256": kvm_vm.hashlib.sha256(b"poison").hexdigest()}}}
+    cached = kvm_vm.acquire_base_image(cfg, True)
+    assert cached != official
+    assert official.read_bytes() == b"official"
+    assert cached.read_bytes() == b"poison"
+    assert cached.name == kvm_vm.url_cache_name(url)
+
+
+def test_hash_mismatch_leaves_the_cached_image(tmp_path, monkeypatch):
+    monkeypatch.setattr(kvm_vm, "BASE_DIR", tmp_path)
+    url = "https://example.com/custom.qcow2"
+    cache = tmp_path / kvm_vm.url_cache_name(url)
+    cache.write_bytes(b"previous")
+
+    def fake_download(src, dst, **kwargs):
+        dst.write_bytes(b"poison")
+
+    monkeypatch.setattr(kvm_vm, "download", fake_download)
+    cfg = {"storage": {"image": {"url": url, "sha256": kvm_vm.hashlib.sha256(b"previous").hexdigest()}}}
+    with pytest.raises(kvm_vm.KVMError, match="SHA256 mismatch"):
+        kvm_vm.acquire_base_image(cfg, True)
+    assert cache.read_bytes() == b"previous"
+    assert not (tmp_path / (cache.name + ".incoming")).exists()
+
+
 # --- build_parser() ---
 
 class TestParser:
@@ -1737,19 +1773,49 @@ def test_reinstall_uses_inspected_disk_when_manifest_is_absent(reinstall_machine
 
 def test_delete_checks_references_to_manifest_cloud_directory(reinstall_machine):
     machine = reinstall_machine
-    cloud = kvm_vm.CLOUD_DIR / "relocated"
-    cloud.mkdir()
+    cloud = kvm_vm.CLOUD_DIR / "test01"
     shared = cloud / "shared.qcow2"
     shared.write_bytes(b"other guest data")
-    manifest = kvm_vm.STATE_DIR / "test01.json"
-    state = json.loads(manifest.read_text())
-    state["cloud_dir"] = str(cloud)
-    manifest.write_text(json.dumps(state))
     machine["other_domain_disk"] = shared
     machine["args"].keep_storage = False
     with pytest.raises(kvm_vm.KVMError, match="referenced by domain"):
         kvm_vm.cmd_delete(machine["args"])
     assert shared.read_bytes() == b"other guest data"
+    assert machine["defined"]
+
+
+def test_delete_refuses_state_paths_outside_managed_directories(reinstall_machine):
+    machine = reinstall_machine
+    machine.update(failure=None)
+    other = kvm_vm.DEF_DIR / "other.yaml"
+    other.write_bytes(b"other definition")
+    base = kvm_vm.BASE_DIR / "base.qcow2"
+    manifest = kvm_vm.STATE_DIR / "test01.json"
+    state = json.loads(manifest.read_text())
+    state["seed"] = str(kvm_vm.CLOUD_DIR / "test01" / ".." / ".." / "base_dir" / "base.qcow2")
+    state["cloud_dir"] = str(kvm_vm.CLOUD_DIR / "test01" / ".." / ".." / "base_dir")
+    state["definition"] = str(other)
+    manifest.write_text(json.dumps(state))
+    machine["args"].keep_storage = False
+    with pytest.raises(kvm_vm.KVMError, match="managed path"):
+        kvm_vm.cmd_delete(machine["args"])
+    assert machine["defined"]
+    assert other.read_bytes() == b"other definition"
+    assert base.read_bytes() == b"base image"
+    assert machine["disk"].read_bytes() == b"original guest data"
+
+
+def test_delete_refuses_a_symlinked_system_disk(reinstall_machine):
+    machine = reinstall_machine
+    machine.update(failure=None)
+    disk = machine["disk"]
+    disk.unlink()
+    disk.symlink_to(kvm_vm.BASE_DIR / "base.qcow2")
+    machine["args"].keep_storage = False
+    with pytest.raises(kvm_vm.KVMError, match="symlink"):
+        kvm_vm.cmd_delete(machine["args"])
+    assert (kvm_vm.BASE_DIR / "base.qcow2").read_bytes() == b"base image"
+    assert disk.is_symlink()
     assert machine["defined"]
 
 

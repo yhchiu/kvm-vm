@@ -58,6 +58,21 @@ def test_create_requires_uplink():
     assert "uplink" in (result.stderr + result.stdout).lower()
 
 
+def test_bridge_name_cannot_escape_the_session_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, "STATE_DIR", tmp_path / "state")
+    with pytest.raises(bridge.BridgeError, match="Invalid bridge"):
+        bridge.session_dir("../../../../tmp/kvm-bridge-escape")
+    assert not (tmp_path / "kvm-bridge-escape").exists()
+    assert not list(tmp_path.rglob("*"))
+
+
+def test_ifupdown_rejects_shell_metacharacters_in_interface_names():
+    meta = _sample_meta()
+    meta["bridge"] = "br0;touch /tmp/pwned"
+    with pytest.raises(bridge.BridgeError, match="Invalid bridge"):
+        bridge.persist_ifupdown(meta)
+
+
 def test_rollback_without_yes_is_refused():
     result = run_tool("rollback", "--bridge", "br0")
     assert result.returncode == 1

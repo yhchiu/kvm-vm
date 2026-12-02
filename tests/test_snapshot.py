@@ -599,6 +599,41 @@ def test_delete_without_a_snapshot_is_refused(host):
         delete()
 
 
+def test_snapshot_delete_does_not_unlink_an_overlay_outside_the_vm(host):
+    host.power = "shut off"
+    base_image = kvm_vm.BASE_DIR / "base.qcow2"
+    original = base_image.read_bytes()
+    kvm_vm.snapshot_dir("test01").mkdir(parents=True)
+    kvm_vm.save_snapshot_record("test01", {
+        "snapshot": "kvm-vm-20260101T000000Z",
+        "status": "ready",
+        "base": str(host.base),
+        "overlay": str(base_image),
+        "guest_state": "shut off",
+        "consistency": "offline",
+    })
+    assert delete() == 0
+    assert base_image.read_bytes() == original
+    assert host.base.read_bytes() == b"data at the recovery point"
+    assert not kvm_vm.snapshot_dir("test01").exists()
+
+
+def test_rollback_refuses_captured_paths_outside_the_vm(host):
+    create()
+    other = kvm_vm.DEF_DIR / "other.yaml"
+    other.write_bytes(b"other definition")
+    captured_path = kvm_vm.snapshot_dir("test01") / "state.json"
+    captured = json.loads(captured_path.read_text())
+    captured["definition"] = str(other)
+    captured["cloud_dir"] = str(kvm_vm.DEF_DIR)
+    captured_path.write_text(json.dumps(captured))
+    with pytest.raises(kvm_vm.KVMError, match="managed path"):
+        rollback()
+    assert other.read_bytes() == b"other definition"
+    assert host.power == "running"
+    assert not list(kvm_vm.DEF_DIR.glob("user-data"))
+
+
 def rollback(yes=True, force=True, no_start=False):
     return kvm_vm.cmd_snapshot_rollback(argparse.Namespace(name="test01", yes=yes, force=force, no_start=no_start))
 
