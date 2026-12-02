@@ -81,6 +81,9 @@ SSH is the one to trust.
   record directory. The disk stays the original image, and libvirt has no
   snapshot. After the dead process is confirmed, removing that lock lets
   `snapshot delete` remove the record.
+- `SIGINT` after the snapshot record appears, and before libvirt creates
+  the snapshot, stops that create. The record stays `creating`, the disk
+  stays the base image, and `snapshot delete` removes the record.
 - `SIGTERM` to a read-only `monitor` process exits 143 and leaves the
   guests running.
 - A full backup started while a native snapshot existed. Snapshot delete
@@ -121,7 +124,7 @@ are marked `e2e`.
 | Cross-OS reinstall of the four exercised families | Passed. |
 | Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. |
 | Snapshot | Passed on libvirt 11.3.0 and QEMU 7.2.22. Native single-disk create, rollback, and delete. Two disks are refused. Legacy state v1 create, rollback, delete, and an offline snapshot also passed. A live delete after that offline snapshot was refused and left the recovery point unchanged; shutdown and delete then kept the new guest file. Migration prepare was blocked while the snapshot existed. |
-| Backup and native restore | Passed with virtnbdbackup 2.55. |
+| Backup and native restore | Passed with virtnbdbackup 2.55. Full and incremental checks both passed. The incremental stream was applied, and the earlier full point was reconstructed on its own; `qemu-img check` found no errors. The booted restore remains the later native set. |
 | Legacy restore compatibility | The acceptance script refuses a native destination. A clean legacy-only host was not available. |
 | Concurrency and the tested interruption | Passed for delete and read-only monitor. |
 | Install and upgrade from v2.1.0 | Passed. Existing configuration was unchanged. |
