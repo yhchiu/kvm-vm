@@ -76,6 +76,12 @@ SSH is the one to trust.
   stay.
 - `SIGTERM` to a read-only `monitor` process exits 143 and leaves the
   guests running.
+- A full backup started while a native snapshot existed. Snapshot delete
+  refused while that checkpoint remained, and the snapshot was unchanged.
+  After the checkpoint was retired, live delete failed with a QEMU
+  permission error. Shutdown and delete kept the guest files written after
+  the snapshot. A new full backup then passed `kvm-vm backup check`, and
+  its checkpoint was retired.
 - A forward that cannot be applied rolls the saved config back. The live
   successful forward was removed after the handshake check.
 

@@ -50,7 +50,10 @@ and state v1 archived before `migrate activate`.
   happens before any disk change. On this lab host, create, rollback, and
   delete passed only after libvirt 11.3.0 was installed. QEMU remained 7.2.22.
   A snapshot taken while the VM was shut off could not be deleted after the
-  next boot until the VM was shut off again. The guest data was kept.
+  next boot until the VM was shut off again. The guest data was kept. A full
+  backup started while another snapshot existed, and the following live
+  delete also needed a shutdown. The guest files written after that snapshot
+  were kept.
 - `kvm-vm backup check` requires virtnbdbackup checksum files. Debian 12's
   1.9.15 package does not write them. 2.55 does.
 - Native drift reports seed ISO contents as `UNKNOWN`.

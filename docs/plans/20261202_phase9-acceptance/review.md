@@ -140,6 +140,8 @@ was verified on this host.
 
 - Snapshots are refused before any disk change when libvirt is older than
   9.9. This host was upgraded to 11.3.0 for the snapshot run. QEMU stayed 7.2.22.
+  A backup started while a snapshot existed, and the next live delete needed
+  a shutdown. Offline delete kept the current guest data.
 - Debian 12's virtnbdbackup 1.9.15 does not write the checksum files that
   `kvm-vm backup check` requires. The lab used upstream 2.55, which does.
   The check was not weakened.
