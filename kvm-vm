@@ -131,6 +131,13 @@ DISTROS = {
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 MAC_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+# virt-install splits --disk and --network on commas. These values are one token each.
+DISK_BUSES = {"virtio"}
+DISK_CACHES = {"none", "writeback", "writethrough", "directsync", "unsafe"}
+DISK_DISCARDS = {"unmap", "ignore"}
+NIC_MODELS = {"virtio"}
+IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+LIBVIRT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,63}$")
 
 
 class KVMError(RuntimeError):
@@ -780,10 +787,25 @@ def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False) -> Dic
     elif network_mode == "nat":
         if not isinstance(libvirt_network, str) or not libvirt_network.strip():
             raise KVMError("network.libvirt_network must be a non-empty libvirt network name")
-    elif not isinstance(parent, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", parent):
+    elif not isinstance(parent, str) or not IFACE_RE.fullmatch(parent):
         raise KVMError("network.parent must be a non-empty Ethernet interface name (up to 15 characters)")
 
+    if network_mode == "bridge" and not IFACE_RE.fullmatch(bridge):
+        raise KVMError("network.bridge must be one interface name of up to 15 characters")
+    if network_mode == "nat" and not LIBVIRT_NAME_RE.fullmatch(libvirt_network):
+        raise KVMError("network.libvirt_network must be one libvirt network name")
+    bus = storage.get("bus", "virtio")
+    cache = storage.get("cache", "none")
+    discard = storage.get("discard", "unmap")
     model = network.get("model", "virtio")
+    for value, allowed, label in (
+        (bus, DISK_BUSES, "storage.bus"),
+        (cache, DISK_CACHES, "storage.cache"),
+        (discard, DISK_DISCARDS, "storage.discard"),
+        (model, NIC_MODELS, "network.model"),
+    ):
+        if not isinstance(value, str) or value not in allowed:
+            raise KVMError(f"Unsupported {label}: {value}")
     mac = network.get("mac") or "auto"
     if mac != "auto" and not MAC_RE.match(str(mac)):
         raise KVMError("network.mac must be 'auto' or a MAC address")
@@ -829,9 +851,9 @@ def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False) -> Dic
         },
         "storage": {
             "disk_gib": disk_gib,
-            "bus": storage.get("bus", "virtio"),
-            "cache": storage.get("cache", "none"),
-            "discard": storage.get("discard", "unmap"),
+            "bus": bus,
+            "cache": cache,
+            "discard": discard,
             "image": {
                 "distro": distro,
                 "url": url,
@@ -2248,12 +2270,29 @@ def define_vm(cfg: Dict[str, Any], disk: Path, seed: Path, *, no_start: bool = F
 
     variant = choose_os_variant(cfg)
 
+    # A comma inside any of these values becomes another virt-install option.
+    for value, allowed, label in (
+        (st["bus"], DISK_BUSES, "storage.bus"),
+        (st["cache"], DISK_CACHES, "storage.cache"),
+        (st["discard"], DISK_DISCARDS, "storage.discard"),
+        (net["model"], NIC_MODELS, "network.model"),
+    ):
+        if not isinstance(value, str) or value not in allowed or "," in value:
+            raise KVMError(f"Unsupported {label}: {value}")
+    if "," in str(disk) or "," in str(seed):
+        raise KVMError("Disk path cannot contain a comma")
     disk_opts = f"path={disk},format=qcow2,bus={st['bus']},cache={st['cache']},discard={st['discard']}"
     if net["mode"] == "bridge":
+        if not IFACE_RE.fullmatch(str(net["bridge"])):
+            raise KVMError(f"Invalid network.bridge: {net['bridge']}")
         net_opts = f"bridge={net['bridge']},model={net['model']},mac={net['mac']}"
     elif net["mode"] == "macvtap":
+        if not IFACE_RE.fullmatch(str(net["parent"])):
+            raise KVMError(f"Invalid network.parent: {net['parent']}")
         net_opts = f"type=direct,source={net['parent']},source.mode=bridge,model={net['model']},mac={net['mac']}"
     else:
+        if not LIBVIRT_NAME_RE.fullmatch(str(net["libvirt_network"])):
+            raise KVMError(f"Invalid network.libvirt_network: {net['libvirt_network']}")
         net_opts = f"network={net['libvirt_network']},model={net['model']},mac={net['mac']}"
     cmd = [
         "virt-install", "--connect", LIBVIRT_URI,

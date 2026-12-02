@@ -120,6 +120,30 @@ class TestNormalizeDefinition:
         assert cfg["network"]["mac"] == "auto"
         assert cfg["cloud_init"]["ssh_port"] == 22
 
+    def test_disk_bus_cannot_inject_virt_install_options(self):
+        raw = _minimal_raw()
+        raw["storage"] = {"image": {"distro": "ubuntu24.04"}, "bus": "virtio,path=/tmp/evil.qcow2"}
+        with pytest.raises(kvm_vm.KVMError, match="storage.bus"):
+            kvm_vm.normalize_definition(raw)
+
+    def test_nic_model_cannot_inject_virt_install_options(self):
+        raw = _minimal_raw()
+        raw["network"] = {"ipv4": {"method": "dhcp"}, "model": "virtio,bridge=br-injected"}
+        with pytest.raises(kvm_vm.KVMError, match="network.model"):
+            kvm_vm.normalize_definition(raw)
+
+    def test_bridge_name_cannot_inject_virt_install_options(self):
+        raw = _minimal_raw()
+        raw["network"] = {"ipv4": {"method": "dhcp"}, "bridge": "br0,mac=52:54:00:00:00:01"}
+        with pytest.raises(kvm_vm.KVMError, match="network.bridge"):
+            kvm_vm.normalize_definition(raw)
+
+    def test_libvirt_network_name_cannot_inject_virt_install_options(self):
+        raw = _minimal_raw()
+        raw["network"] = {"mode": "nat", "ipv4": {"method": "dhcp"}, "libvirt_network": "default,model=e1000"}
+        with pytest.raises(kvm_vm.KVMError, match="libvirt_network"):
+            kvm_vm.normalize_definition(raw)
+
     @pytest.mark.parametrize("for_clone", [False, True])
     @pytest.mark.parametrize("requested, expected", [(None, "q35"), ("q35", "q35"),
                                                        ("pc", "pc"), ("pc-q35-9.2", "pc-q35-9.2")])
