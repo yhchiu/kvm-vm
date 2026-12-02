@@ -63,6 +63,10 @@ and state v1 archived before `migrate activate`.
 - Macvtap still cannot be reached from the host that owns the parent NIC.
 - Same-host native restore will not overwrite an existing disk, seed,
   provisioning file, state file, or migration stage.
+- A sealed copy that loses file timestamps is refused before any disk is
+  written. The same set, copied with timestamps kept, restored on a
+  second libvirt in a nested KVM host. The restored VM stayed shut off
+  with autostart disabled until it was started on that host's own NAT.
 
 ## Why this is not v3.0.0
 

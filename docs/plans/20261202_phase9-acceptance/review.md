@@ -150,9 +150,11 @@ was verified on this host.
   short ID.
 - Same-host native restore refuses an existing disk, cloud directory,
   provisioning file, state file, and migration stage. The operator must move
-  those aside first. `virsh checkpoint-delete` also fails while the domain
-  is shut off; `virsh undefine --checkpoints-metadata` removes the metadata
-  without deleting backup files.
+  those aside first. A later run restored the sealed set on a second
+  libvirt in a nested KVM host instead of moving the live guest aside.
+  `virsh checkpoint-delete` also fails while the domain is shut off;
+  `virsh undefine --checkpoints-metadata` removes the metadata without
+  deleting backup files.
 - `domifaddr` can list a stale DHCP lease before the address that answers.
 - An isolated bridge has no apt route, so cloud-init cannot install
   `qemu-guest-agent` there. The IP tool then has no agent until the package

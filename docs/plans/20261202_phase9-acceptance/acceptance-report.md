@@ -69,6 +69,10 @@ SSH is the one to trust.
   sealed checksum, a management bundle whose own digest no longer matches,
   and a backup domain UUID that does not match the management bundle.
   The original set still verifies, and no domain was created.
+- A copy whose file timestamps were not preserved was refused before any
+  disk write. The same set copied with timestamps kept passed checksums,
+  restored onto a second libvirt, and was booted there. See the backup
+  row below.
 - Legacy acceptance restore refuses a native set instead of raising
   `FileNotFoundError`.
 - Creating a VM on the bridge address of the host is refused before a
@@ -134,12 +138,12 @@ are marked `e2e`.
 | Criterion | Status |
 | --- | --- |
 | Independent review | Done. See [review.md](review.md). No open critical or high finding. |
-| Offline suite, gate off and on | Passed at `bb41ead` / `14155a8`. |
+| Offline suite, gate off and on | Passed at `ba11dc1` / `a7f7ab5`: 1304 passed, 4 skipped, 31 deselected. |
 | Migration, native lifecycle, reinstall | Passed on the lab host. |
 | Cross-OS reinstall of the four exercised families | Passed. |
 | Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. |
 | Snapshot | Passed on libvirt 11.3.0 and QEMU 7.2.22. Native single-disk create, rollback, and delete. Two disks are refused. Legacy state v1 create, rollback, delete, and an offline snapshot also passed. A live delete after that offline snapshot was refused and left the recovery point unchanged; shutdown and delete then kept the new guest file. Migration prepare was blocked while the snapshot existed. |
-| Backup and native restore | Passed with virtnbdbackup 2.55. Full and incremental checks both passed. The incremental stream was applied, and the earlier full point was reconstructed on its own; `qemu-img check` found no errors. The booted restore remains the later native set. |
+| Backup and native restore | Passed with virtnbdbackup 2.55. Full and incremental checks both passed. The incremental stream was applied, and the earlier full point was reconstructed on its own; `qemu-img check` found no errors. The same sealed point was then restored on a second libvirt inside a nested KVM host. It came up shut off, with autostart disabled, and kept the original UUID, MAC, and instance id. After boot on that host's own NAT, SSH and the guest agent worked. The backup's marker file was present. Files written on the source after that backup were absent. The source guest was not modified, and the nested host was deleted afterward. |
 | Legacy restore compatibility | The acceptance script refuses a native destination. A clean legacy-only host was not available. |
 | Concurrency and the tested interruption | Passed. Delete, snapshot create, and a held lifecycle lock refuse the other writers. SIGKILL, SIGINT, and a read-only SIGTERM were recovered without changing the two long-running guests. |
 | Install and upgrade from v2.1.0 | Passed. Existing configuration was unchanged. |
