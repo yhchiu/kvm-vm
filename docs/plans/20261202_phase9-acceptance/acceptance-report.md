@@ -1,0 +1,122 @@
+# Phase 9 final acceptance report
+
+This report records the Phase 9 review and the remote-host run. It does
+not declare production readiness. Public addresses, lab keys, guest
+passwords, and disk images are not included.
+
+## Recommendation
+
+Do not enable the production cutover. Do not tag `v3.0.0`.
+
+The security findings from this review are fixed, and both gate settings
+pass the offline suite. Snapshot acceptance did not run, because this
+host's libvirt is 9.0.0 and the product floor is 9.9. Macvtap runtime
+traffic was not verified. Those two items are still open on the Phase 9
+checklist.
+
+## Documents
+
+| Topic | Where it lives |
+| --- | --- |
+| Architecture and ownership | [ADR 0008](../../adr/0008-libvirt-native-management.md) |
+| Definition fields | [configuration.md](../../configuration.md) |
+| Commands | [commands.md](../../commands.md) |
+| Migration, reinstall, backup, restore | [full-backup-restore.md](../../full-backup-restore.md), [snapshots.md](../../snapshots.md) |
+| Companion tools | [guest-ip.md](../../guest-ip.md), [nat-ip.md](../../nat-ip.md), [forward-nat.md](../../forward-nat.md), [bridge-host.md](../../bridge-host.md) |
+| Drift | [kvm-vm-check.md](../../kvm-vm-check.md) |
+| Monitoring | [monitoring.md](../../monitoring.md) |
+| Review findings | [review.md](review.md) |
+| Release notes | [release-notes.md](release-notes.md) |
+
+## Environment
+
+Remote Debian 12 host, used only for acceptance. QEMU 7.2, libvirt 9.0.0,
+virt-install 4.1.0, iptables 1.8.9 (nf_tables), Python 3.11. Management
+connectivity stays on its original NIC. That NIC was not bridged. The
+second physical port was brought up only long enough to see that it had
+no carrier, then set down again. Libvirt's `default` NAT network was used
+for the long-lived guests. virtnbdbackup 2.55 was installed for the backup
+checks because the distro 1.9.15 package does not write checksum files.
+
+Two guests remained at the end of the run: one migrated Debian NAT VM and
+one native VM whose last reinstall is Rocky Linux 9. Test bridge and
+macvtap guests were deleted.
+
+## OS and network matrix
+
+| Guest | Operation | Network | Result |
+| --- | --- | --- | --- |
+| Debian 12 | Migrate, backup, restore, clone, maintenance, password reset | libvirt NAT | Passed |
+| Debian 12 | Native create, then reinstall | libvirt NAT | Passed |
+| Ubuntu 24.04 | Cross-OS reinstall | libvirt NAT, hardware kept | Passed |
+| AlmaLinux 9 | Cross-OS reinstall | libvirt NAT, hardware kept | Passed |
+| Rocky Linux 9 | Cross-OS reinstall | libvirt NAT, hardware kept | Passed |
+| Debian 12 | Static IPv4, then add IPv6, reboot | Isolated bridge, netplan | Passed |
+| Debian 12 | Macvtap create and config-only address change | Unplugged second port, guest shut off | Partial |
+| NetworkManager, ifupdown | Guest IP tool | Not run on this host | Not tested |
+
+`domifaddr` can list a stale DHCP lease first. The address that answers
+SSH is the one to trust.
+
+## Failure recovery and concurrency
+
+- A corrupted virtnbdbackup checksum is rejected. The good sealed set still
+  verifies.
+- Legacy acceptance restore refuses a native set instead of raising
+  `FileNotFoundError`.
+- Creating a VM on the bridge address of the host is refused before a
+  domain exists.
+- Corrupt provisioning makes drift exit 2. It does not fall back to an
+  old effective YAML.
+- Two deletes of the same clone: one holds the lifecycle lock and deletes
+  only that clone; the other is refused. The source disk and SSH session
+  stay.
+- `SIGTERM` to a read-only `monitor` process exits 143 and leaves the
+  guests running.
+- A forward that cannot be applied rolls the saved config back. The live
+  successful forward was removed after the handshake check.
+
+Host reboot was not part of this run. Synchronous libvirt hooks still do
+not take the lifecycle lock.
+
+## Offline regression
+
+Each line is one `python3 -m pytest -q tests -m 'not e2e'` run. Do not add
+the rows together.
+
+| Commit | Gate | Result |
+| --- | --- | --- |
+| `0d75bc6` | off | 1269 passed, 14 skipped, 31 deselected |
+| `67a590b` (`v2.1.0`) | off | 1142 passed, 4 skipped, 31 deselected |
+| `cd0fad7` / lab `f2f08b4` | off and on | 1301 passed, 4 skipped, 31 deselected |
+| `bb41ead` / lab `14155a8` | off and on | 1303 passed, 4 skipped, 31 deselected |
+
+Later commits on this branch are documentation only. Four skips are
+optional packages or the live bridge drill. Thirty-one deselected tests
+are marked `e2e`.
+
+## Release gate
+
+| Criterion | Status |
+| --- | --- |
+| Independent review | Done. See [review.md](review.md). No open critical or high finding. |
+| Offline suite, gate off and on | Passed at `bb41ead` / `14155a8`. |
+| Migration, native lifecycle, reinstall | Passed on the lab host. |
+| Cross-OS reinstall of the four exercised families | Passed. |
+| Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. |
+| Snapshot | Not run. Host libvirt 9.0.0 is below the 9.9 floor. |
+| Backup and native restore | Passed with virtnbdbackup 2.55. |
+| Legacy restore compatibility | The acceptance script refuses a native destination. A clean legacy-only host was not available. |
+| Concurrency and the tested interruption | Passed for delete and read-only monitor. |
+| Install and upgrade from v2.1.0 | Passed. Existing configuration was unchanged. |
+| Macvtap runtime | Not verified. |
+| Docs and release notes | This report and [release-notes.md](release-notes.md). |
+| Production gate and `v3.0.0` tag | Not done. The criteria above are not all met. |
+
+## Evidence index
+
+Detailed logs stay on the lab host under `/path/to/lab-artifact`.
+They are not committed. They contain lab addresses and must not be copied
+into git. The credential file used for the password-reset check is mode
+`0600` and is not in that evidence tree. A SHA256 list of the text logs
+is produced with the delivery archive, not from log bodies.

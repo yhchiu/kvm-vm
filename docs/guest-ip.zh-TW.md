@@ -61,7 +61,7 @@ Seed 檔案與備份，確認後才重試；若 CD-ROM 未掛載，先確認原 
 再依 [英文復原說明](guest-ip.md#failure-handling) 手動插入。不得直接清除未確認的
 復原資料或鎖。此工具不會自動修正外部修改。複雜網路情境由管理員手動處理。
 
-目前為開發版本，離線測試已納入；正式環境使用前須完成
+目前為開發版本，離線測試已納入。Phase 9 在獨立 bridge 上驗證 Debian 12 netplan 的靜態 IPv4，並在不移除 IPv4 與 link-local 的情況下加上 IPv6，重開機後 instance ID 不變。Macvtap 只做了關機狀態的 config-only 更新。這次沒有驗 NetworkManager 與 ifupdown。見
 [KVM 實機驗收清單](../tests/GUEST_IP_ACCEPTANCE.md)。
 
 ## v3 開發預覽

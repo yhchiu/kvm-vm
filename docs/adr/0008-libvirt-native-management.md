@@ -1,7 +1,7 @@
 # ADR 0008: Native libvirt configuration and separate provisioning policy
 
-Status: Accepted for v3 development; not activated in this batch.
-Baseline: 8e7955e (v2.1.0).
+Status: Accepted. The writers are implemented behind `NATIVE_CUTOVER_ENABLED`, which stays false in production.
+Baseline: 8e7955e (v2.1.0). Phase 9 review: `d663c66`.
 
 Templates are complete create/clone inputs. Persistent libvirt configuration
 owns CPU (including topology/pinning), memory, machine/firmware, disk device
@@ -34,3 +34,16 @@ Legacy snapshot/backup readers must remain supported; recovery records must
 capture configuration and state from the same point. New schema is not assumed
 downgrade-compatible. Preserve original data; distinguish migration rollback
 from rollback after subsequent resource changes.
+
+## Phase 9 state
+
+Native create, clone, reinstall, migrate activate, companions, backup, and
+restore exist and are tested with the gate on. `install.sh` still does not
+migrate an existing VM. Turning the gate on does not rewrite VMs by itself.
+
+Migration rollback means putting back the legacy definition and state v1 that
+were archived before `migrate activate`. It does not mean running a v2.1.0
+binary against state v2. A VM already activated to state v2 cannot be downgraded
+by copying its provisioning YAML and state file onto an older tree. Software
+downgrade of the tools is a separate action and does not undo a completed
+migration.

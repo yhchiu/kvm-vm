@@ -1,5 +1,8 @@
 # Phase 9 independent review
 
+The release decision and the host matrix are in
+[acceptance-report.md](acceptance-report.md). v3.0.0 is not tagged.
+
 Reviewed production tree: `bb41ead` on `feat/libvirt-native-management`.
 Lab tree with the cutover gate enabled: `14155a8` on `lab/native-cutover`.
 Review baseline: `0d75bc6`. That commit is still an ancestor of both trees.

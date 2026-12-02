@@ -96,7 +96,10 @@ settings. No background services, database or automatic drift reconciliation.
 ## Validation status
 
 Development implementation; offline tests are in `tests/test_guest_ip_tool.py`.
-Before production use, complete the real-host matrix in
+Phase 9 verified Debian 12 netplan on an isolated bridge for static IPv4, added
+IPv6 without dropping IPv4 or link-local, and kept the instance ID across a
+reboot. Macvtap was checked only as a shut-off config-only update. NetworkManager
+and ifupdown were not part of that host run. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
 References: [virsh change-media](https://libvirt.org/manpages/virsh.html#change-media),
