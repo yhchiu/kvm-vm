@@ -1,0 +1,190 @@
+# Phase 9 independent review
+
+Reviewed production tree: `bb41ead` on `feat/libvirt-native-management`.
+Lab tree with the cutover gate enabled: `14155a8` on `lab/native-cutover`.
+Review baseline: `0d75bc6`. That commit is still an ancestor of both trees.
+The production gate `NATIVE_CUTOVER_ENABLED` stays false. The version string
+is still `2.1.0`. There is no `v3.0.0` tag.
+
+This is a code and real-host review of the native-management branch. It is
+not a production-ready declaration. Real-host checks ran on a remote Debian
+12 KVM host. The management NIC was not bridged and was not given a test
+address. Public addresses, lab keys, and guest passwords are not recorded
+here. Large logs and disk images stay on that host.
+
+## Result
+
+No open critical or high finding remains in the fixes below. Several
+declared features are still unverified on this host, so the Phase 9 release
+criteria are not met. Do not enable the production cutover or tag `v3.0.0`
+on this evidence alone.
+
+## Findings
+
+### F1. virt-install option injection
+
+- Severity: high
+- Status: fixed in `7775684` (lab `997aa7b`)
+- Cause: virt-install 4.1.0 splits `--disk` and `--network` on commas. Disk
+  bus, cache, discard, NIC model, bridge, and libvirt network names were
+  copied into those arguments. A later `path=` could replace the prepared
+  disk.
+- Impact: a definition could point the new domain at a different disk file.
+- Check: a dry-run `--print-xml` selected the injected path and defined no
+  domain. Normalize tests cover the allow-lists. The same checks run again
+  immediately before virt-install.
+- Fix: allow only the documented disk and NIC tokens, and interface or
+  network names that cannot contain a comma. Refuse a disk or seed path that
+  contains a comma.
+
+### F2. Unmanaged path use in delete, snapshot, restore, and bridge
+
+- Severity: high
+- Status: fixed in `bf1e3e7` (lab `ca5103a`)
+- Cause: delete, snapshot rollback, and snapshot delete trusted path strings
+  from state or snapshot JSON. A path that only started with a managed
+  directory could remove or replace another VM's files. A custom image URL
+  was cached under the URL basename. Bridge setup wrote interface names into
+  shell lines. Legacy restore treated the VM name as a path.
+- Impact: wrong disk, seed, state, or cache file could be deleted or
+  replaced.
+- Fix: those operations accept only that VM's canonical disk, seed,
+  cloud-init directory, definition, and snapshot overlay, and they refuse
+  symlinks. The image cache name is a hash of the URL. Bridge names must
+  match a short allow-list. The restore name is one VM name, and only the
+  matching system-disk and seed attributes are rewritten.
+
+### F3. Legacy reinstall followed the native gate
+
+- Severity: high
+- Status: fixed in `997cff9` (lab `b58434f`)
+- Cause: legacy reinstall undefines the domain before it records the result.
+  `save_state` followed `NATIVE_CUTOVER_ENABLED`, so a failed native publish
+  could run after the domain was already gone.
+- Impact: an unmigrated VM could be left undefined with no new native record.
+- Fix: `save_state` takes `publish_native`. Legacy reinstall passes false.
+  Create and clone still follow the gate. Unmigrated VMs stay on effective
+  YAML until `migrate activate`.
+
+### F4. Forward filter match rejected by iptables 1.8.9
+
+- Severity: medium
+- Status: fixed in `cd0fad7` (lab `f2f08b4`)
+- Cause: the filter rule used `--ctstatus DNAT`. Debian 12 iptables 1.8.9
+  rejects that match. The command saved the forwarding file before the live
+  rule failed.
+- Impact: a failed change could leave a saved forward config without the
+  intended filter rule.
+- Check: `tests/test_forward_tool.py` (17 passed) asserts two `--ctstate`
+  matches and no `--ctstatus`. On the lab host, a temporary TCP forward to a
+  pinned NAT guest completed an external SSH handshake, and the rule and
+  reservation were then removed.
+- Fix: match `NEW,ESTABLISHED,RELATED` and a second `DNAT` state. If applying
+  live rules fails, remove the partial chains and delete a config created by
+  that command.
+- Doc: `docs/forward-nat.md` matches the shipped rule. The historical plan
+  spec now says the same.
+
+### F5. Acceptance restore script crashed on a native set
+
+- Severity: medium for the acceptance tool, not the product writer
+- Status: fixed in `bb41ead` (lab `14155a8`)
+- Cause: `tests/restore_recovery_point.py` read `points/N/config.json` before
+  it looked for native management files. A sealed native set has no
+  `config.json`.
+- Impact: the legacy acceptance script raised `FileNotFoundError` instead of
+  the intended refusal. It did not start a restore.
+- Check: `tests/test_restore_recovery_point.py`, 11 passed on both trees. A
+  real sealed set now exits with the native-set refusal, and the source VM
+  stays running.
+- Fix: detect the native bundle first. Require `config.json` only for a
+  legacy point.
+
+### F6. Restore preflight test scanned the live inventory
+
+- Severity: test defect
+- Status: fixed in `4d765c1` (lab `f1880c3`)
+- Cause: the CLI chain test read the host provisioning and state directories.
+  After a native VM existed, that scan refused legacy restore before the
+  backup-chain check ran.
+- Fix: the test uses empty directories. Refusal of a native inventory remains
+  a separate test. The production check was not weakened.
+
+## Real-host acceptance
+
+These checks used the lab tree. The installed `/usr/local/sbin/kvm-vm` is the
+production tree and keeps the gate off.
+
+| Area | Result |
+| --- | --- |
+| Native migration of one running NAT VM | Passed. State v2, no effective YAML. |
+| Native create | Passed. |
+| Same-OS and cross-OS reinstall | Passed for Debian 12, Ubuntu 24.04, AlmaLinux 9, and Rocky Linux 9. Data disk and UUID kept. Instance ID changes, as cloud-init requires. |
+| Native clone and concurrent delete | Passed. The copy had a new UUID, MAC, instance ID, and no backing file. One delete took the lifecycle lock; the other was refused. The source disk and SSH session stayed. |
+| Maintenance and password reset | Passed. Policy is stored in provisioning. The new password was written to a mode `0600` file and was not printed. SSH key login still worked. |
+| Backup and native restore | Passed with virtnbdbackup 2.55. A bad checksum was rejected. Restore left the VM shut off with autostart off, then boot kept the UUID, instance ID, and guest marker. |
+| Drift | Passed with zero mismatches. `--strict` exits 3 because each native seed ISO is `UNKNOWN`. |
+| NAT pin, forward, exporter, identity | Passed. The exporter listened on `127.0.0.1` only. |
+| Install and upgrade | Passed. v2.1.0 install, then two current installs, left provisioning, state, and definitions byte-for-byte unchanged. A custom prefix kept an administrator file. Provisioning mode was `0700`. |
+| Bridge static IPv4 and IPv6 | Passed on an isolated bridge using documentation addresses `192.0.2.0/24` and `2001:db8:0:2::/64`. Changing IPv4 did not change the instance ID. Adding IPv6 kept IPv4 and link-local. Both addresses survived a reboot. A conflicting host address was refused and created no domain. |
+| Snapshot | Blocked. This host's libvirt is 9.0.0. The product floor is 9.9. |
+| Macvtap live guest | Not tested. The management NIC was not used as a parent. |
+
+## Limitations that remain
+
+These do not reopen F1–F6. They do block a claim that every declared feature
+was verified on this host.
+
+- Snapshots are refused before any disk change when libvirt is older than
+  9.9. This host was not upgraded.
+- Debian 12's virtnbdbackup 1.9.15 does not write the checksum files that
+  `kvm-vm backup check` requires. The lab used upstream 2.55, which does.
+  The check was not weakened.
+- Native drift reports seed ISO contents as `UNKNOWN`. That is not a match.
+- `choose_os_variant` can still fall back to `generic` when osinfo has no
+  short ID.
+- Same-host native restore refuses an existing disk, cloud directory,
+  provisioning file, state file, and migration stage. The operator must move
+  those aside first. `virsh checkpoint-delete` also fails while the domain
+  is shut off; `virsh undefine --checkpoints-metadata` removes the metadata
+  without deleting backup files.
+- `domifaddr` can list a stale DHCP lease before the address that answers.
+- An isolated bridge has no apt route, so cloud-init cannot install
+  `qemu-guest-agent` there. The IP tool then has no agent until the package
+  is installed another way. A connected bridge is not affected by that.
+- The historical host-audit warning that live and persistent machine or disk
+  settings differ was not given a separate root cause. Compared machine type
+  and disk paths matched during later checks.
+
+## Offline regression
+
+Do not add these runs together. Each line is one complete `pytest` selection
+of `tests -m 'not e2e'`.
+
+| Tree | Commit | Result |
+| --- | --- | --- |
+| Baseline, before later fixes | `0d75bc6` | 1269 passed, 14 skipped, 31 deselected |
+| Tag `v2.1.0` | `67a590b` | 1142 passed, 4 skipped, 31 deselected |
+| Both gates, before the forward fix | `4d765c1` / lab equivalent | 1300 passed, 4 skipped, 31 deselected |
+| Both gates, forward fix | `cd0fad7` / `f2f08b4` | 1301 passed, 4 skipped, 31 deselected |
+| Both gates, current trees | `bb41ead` / `14155a8` | 1303 passed, 4 skipped, 31 deselected |
+
+Four skips are optional host packages or a live bridge test that is off
+unless `KVM_VM_BRIDGE_LIVE=1`. Thirty-one deselected tests are marked `e2e`
+and need a real KVM guest. They were not turned into unit tests and their
+assertions were not lowered.
+
+## Release decision
+
+Section 18 of the acceptance task is not satisfied:
+
+- Snapshot acceptance did not run on this host.
+- Macvtap was not live-tested in this phase.
+- Release notes and the final acceptance report are not finished.
+- The production gate is still off, by design, until those gaps are closed
+  or explicitly accepted as documented limitations that do not affect the
+  supported range.
+
+The supported snapshot range in `docs/snapshots.md` is unchanged. Passing
+the 9.9 floor on another host would still need that host's own acceptance
+record.

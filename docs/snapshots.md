@@ -78,7 +78,7 @@ Creation checks all of these before it changes anything, and refuses otherwise:
 
 - libvirt daemon API floor of 9.9 through the QEMU driver (`qemu:///system`).
   This is separate from the tested host configurations above.
-- A VM managed by kvm-vm (state manifest and effective definition present).
+- A VM managed by kvm-vm. Native state v2 uses its provisioning record. An unmigrated VM still needs its effective definition.
 - The VM is running or shut off (not paused).
 - Exactly one system disk: a regular, standalone qcow2 file whose live,
   persistent and managed paths agree. No backing file, internal snapshot,

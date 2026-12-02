@@ -31,9 +31,10 @@ manages IPv4 port forwarding via libvirt's documented `iptables` + hook model.
   - Ingress selector defaults to `! -i <virbr> -m addrtype --dst-type LOCAL`
     (preventing outbound VM traffic hijacking) and can be narrowed with
     `listen_ip` and/or `interface`.
-  - `FORWARD` rules match `-m conntrack --ctstatus DNAT` so only DNAT-translated
-    flows are accepted, and `deny` rules use `-j RETURN` in `KVMF_N_<h>` before
-    the matching DNAT rule.
+  - `FORWARD` rules match a second `-m conntrack --ctstate DNAT` so only
+    DNAT-translated flows are accepted. iptables 1.8.9 rejects
+    `--ctstatus DNAT`; that earlier match is not shipped. `deny` rules use
+    `-j RETURN` in `KVMF_N_<h>` before the matching DNAT rule.
   - Same-port ranges omit the destination port (`--to-destination <ip>`);
     single guest ports use `--to-destination <ip>:<port>`; equal-length shifted
     ranges use `--to-destination <ip>:<g1>-<g2>/<h1>` (`baseport`).
