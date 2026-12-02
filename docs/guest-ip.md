@@ -137,6 +137,11 @@ bridge answered one documentation name and did not answer another. The
 guest resolved the served name to that bridge address before and after
 an address change, and kept the same nameserver and default route. The
 tool's own verify still checks the address and default route, not DNS.
+Router advertisements for `fd00:192:0:2::/64` on that bridge gave a
+guest with no static IPv6 policy one global address. After an IPv4
+change, that address, link-local, and the advertised default route were
+still present. The global address was briefly tentative, so the
+verified-address line listed only the new IPv4 address.
 Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
