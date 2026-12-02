@@ -121,6 +121,13 @@ SSH is the one to trust.
   so the QEMU user could traverse them. Boot to SSH took 35.4 s. The source
   guest and the nested host were deleted afterward. That restored guest was
   not migrated to native.
+- A later disposable state v1 guest was restored the same way on a new clean
+  nested host, then shut down with ACPI. `migrate prepare` staged it.
+  `migrate activate`, using the gate-on binary, published native provisioning
+  and state v2 and kept the legacy backup. UUID and MAC stayed the same.
+  After the next boot on that host's own NAT, guest identity still matched.
+  Restore took 15.3 s and boot to SSH took 35.6 s. The source guest and the
+  nested host were deleted. The two long-running guests were unchanged.
 
 Host reboot was not part of this run. Synchronous libvirt hooks still do
 not take the lifecycle lock.
@@ -156,7 +163,7 @@ are marked `e2e`.
 | Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. |
 | Snapshot | Passed on libvirt 11.3.0 and QEMU 7.2.22. Native single-disk create, rollback, and delete. Two disks are refused. Legacy state v1 create, rollback, delete, and an offline snapshot also passed. A live delete after that offline snapshot was refused and left the recovery point unchanged; shutdown and delete then kept the new guest file. Migration prepare was blocked while the snapshot existed. |
 | Backup and native restore | Passed with virtnbdbackup 2.55. Full and incremental checks both passed. The incremental stream was applied, and the earlier full point was reconstructed on its own; `qemu-img check` found no errors. The same sealed point was then restored on a second libvirt inside a nested KVM host. It came up shut off, with autostart disabled, and kept the original UUID, MAC, and instance id. After boot on that host's own NAT, SSH and the guest agent worked. The backup's marker file was present. Files written on the source after that backup were absent. The source guest was not modified, and the nested host was deleted afterward. |
-| Legacy restore compatibility | Passed on a clean nested host with the gate off. The acceptance script still refuses a destination that already has native provisioning or state. Libvirt 9 rejected an itco watchdog added by libvirt 11; the script defined the domain without that watchdog and warned. Disk and cloud directories were mode 0755. The restored guest was deleted with the nested host and was not migrated to native. |
+| Legacy restore compatibility | Passed on a clean nested host with the gate off, then migrated to native on that host. The acceptance script still refuses a destination that already has native provisioning or state. Libvirt 9 rejected an itco watchdog added by libvirt 11; the script defined the domain without that watchdog and warned. Disk and cloud directories were mode 0755. After an ACPI shutdown, prepare and activate published state v2 and kept the legacy backup. UUID and MAC stayed the same, and guest identity matched after the next boot. Both test guests were then deleted. |
 | Concurrency and the tested interruption | Passed. Delete, snapshot create, and a held lifecycle lock refuse the other writers. SIGKILL, SIGINT, and a read-only SIGTERM were recovered without changing the two long-running guests. |
 | Install and upgrade from v2.1.0 | Passed. Existing configuration was unchanged. |
 | Macvtap runtime | Not verified. An unplugged parent and a macvlan on it stay `LOWERLAYERDOWN`, so the guest cannot be reached. The management NIC was not used. |

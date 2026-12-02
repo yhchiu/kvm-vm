@@ -74,8 +74,11 @@ and state v1 archived before `migrate activate`.
   unchanged.
 - The legacy acceptance restore creates disk and cloud directories mode
   0755. A 0700 directory left by umask 077 cannot be traversed by the QEMU
-  user. A clean nested host then booted the restored guest. That guest was
-  not migrated to native before the nested host was deleted.
+  user. A clean nested host then booted the restored guest. A later clean
+  host restored another legacy full set, shut that guest off, and migrated
+  it to native management. State became version 2, the UUID and MAC stayed
+  the same, and guest identity still matched after the next boot. The nested
+  host was then deleted.
 
 ## Why this is not v3.0.0
 
