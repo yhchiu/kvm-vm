@@ -120,7 +120,9 @@ the reinstall received a new instance ID. Making the cloud-init netplan
 file immutable caused the guest write and its rollback to fail. The
 running address, instance ID, provisioning file, and canonical seed
 hashes stayed unchanged, and the staged seed was kept until the guest
-was deleted.
+was deleted. Forcing the first live CD-ROM insert to fail, after the
+guest and provisioning already had the new address, restored the original
+media. The canonical seed hashes and the instance ID stayed the same.
 Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
