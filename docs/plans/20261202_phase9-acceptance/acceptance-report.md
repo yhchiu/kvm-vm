@@ -65,6 +65,7 @@ macvtap guests were deleted.
 | Debian 12 | Non-default route kept across an IPv4 change | Isolated bridge, netplan | Passed |
 | Debian 12 | Provisioning save failed, then the same change was retried | Isolated bridge, netplan | Passed |
 | Debian 12 | IP change while a snapshot exists | Isolated bridge, external snapshot | Passed |
+| Debian 12 | DNS written by the tool resolves on the guest | Isolated bridge, dnsmasq on that bridge only | Passed |
 
 The Debian 12 image on that bridge started on netplan. A dry-run named
 that backend and did not change provisioning. The same disposable guest
@@ -148,6 +149,15 @@ could not be uniquely verified. The running address, instance ID,
 provisioning file, and canonical seed hashes stayed unchanged. Snapshot
 delete kept the current guest data, and the guest and bridge were then
 deleted.
+
+A later disposable guest used a DNS server bound only to that bridge.
+The server answered one documentation name and did not answer another.
+Before and after the tool changed the address, the guest resolved the
+served name to the bridge address, failed the other name, kept
+`192.0.2.1` as its nameserver, and kept the default route through that
+address. The instance ID and the `user-data` and `meta-data` hashes
+stayed the same. The DNS process, guest, and bridge were removed. The
+tool's own verify still checks the address and default route, not DNS.
 
 `domifaddr` can list a stale DHCP lease first. The address that answers
 SSH is the one to trust.
@@ -266,7 +276,7 @@ are marked `e2e`.
 | Offline suite, gate off and on | Passed at `ecb4878` / `cd109d3`: 1305 passed, 4 skipped, 31 deselected. |
 | Migration, native lifecycle, reinstall | Passed on the lab host. |
 | Cross-OS reinstall of the four exercised families | Passed. |
-| Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. Debian 12 ifupdown and NetworkManager each accepted one static IPv4 change on an isolated bridge. A later guest kept the other address family when one family changed, including after an ACPI shutdown and start. Static and DHCP transitions passed, and native reinstall kept the updated address. An immutable netplan file made the guest apply fail without changing the running address, provisioning, or canonical seed. A failed live seed insert restored the original CD-ROM and left the canonical seed unchanged while the guest and provisioning already had the new address. A non-default static route stayed in netplan and in the guest routing table when the managed IPv4 address changed. An immutable provisioning file made the save fail after the guest address had changed; retrying the same command then saved the new provisioning and updated the seed. An external snapshot made `kvm-vm-ip set` stop before changing the address, because the overlay was the active disk. |
+| Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. Debian 12 ifupdown and NetworkManager each accepted one static IPv4 change on an isolated bridge. A later guest kept the other address family when one family changed, including after an ACPI shutdown and start. Static and DHCP transitions passed, and native reinstall kept the updated address. An immutable netplan file made the guest apply fail without changing the running address, provisioning, or canonical seed. A failed live seed insert restored the original CD-ROM and left the canonical seed unchanged while the guest and provisioning already had the new address. A non-default static route stayed in netplan and in the guest routing table when the managed IPv4 address changed. An immutable provisioning file made the save fail after the guest address had changed; retrying the same command then saved the new provisioning and updated the seed. An external snapshot made `kvm-vm-ip set` stop before changing the address, because the overlay was the active disk. A DNS server bound only to the isolated bridge answered one name for the guest before and after an address change. |
 | Snapshot | Passed on libvirt 11.3.0 and QEMU 7.2.22. Native single-disk create, rollback, and delete. Two disks are refused. Legacy state v1 create, rollback, delete, and an offline snapshot also passed. A live delete after that offline snapshot was refused and left the recovery point unchanged; shutdown and delete then kept the new guest file. Migration prepare was blocked while the snapshot existed. |
 | Backup and native restore | Passed with virtnbdbackup 2.55. Full and incremental checks both passed. The incremental stream was applied, and the earlier full point was reconstructed on its own; `qemu-img check` found no errors. The same sealed point was then restored on a second libvirt inside a nested KVM host. It came up shut off, with autostart disabled, and kept the original UUID, MAC, and instance id. After boot on that host's own NAT, SSH and the guest agent worked. The backup's marker file was present. Files written on the source after that backup were absent. The source guest was not modified, and the nested host was deleted afterward. |
 | Legacy restore compatibility | Passed on a clean nested host with the gate off, then migrated to native on that host. The acceptance script still refuses a destination that already has native provisioning or state. Libvirt 9 rejected an itco watchdog added by libvirt 11; the script defined the domain without that watchdog and warned. Disk and cloud directories were mode 0755. After an ACPI shutdown, prepare and activate published state v2 and kept the legacy backup. UUID and MAC stayed the same, and guest identity matched after the next boot. Both test guests were then deleted. |

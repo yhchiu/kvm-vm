@@ -132,7 +132,11 @@ the same command saved that provisioning and updated the seed. The
 snapshot was active, `set` exited before printing a guest backend. The
 overlay was the active disk, so the owned disk could not be uniquely
 verified. The address, instance ID, provisioning file, and canonical
-seed hashes stayed unchanged.
+seed hashes stayed unchanged. A DNS server bound only to the isolated
+bridge answered one documentation name and did not answer another. The
+guest resolved the served name to that bridge address before and after
+an address change, and kept the same nameserver and default route. The
+tool's own verify still checks the address and default route, not DNS.
 Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
