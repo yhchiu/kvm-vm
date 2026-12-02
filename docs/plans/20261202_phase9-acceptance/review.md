@@ -130,7 +130,7 @@ production tree and keeps the gate off.
 | NAT pin, forward, exporter, identity | Passed. The exporter listened on `127.0.0.1` only. |
 | Install and upgrade | Passed. v2.1.0 install, then two current installs, left provisioning, state, and definitions byte-for-byte unchanged. A custom prefix kept an administrator file. Provisioning mode was `0700`. |
 | Bridge static IPv4 and IPv6 | Passed on an isolated bridge using documentation addresses `192.0.2.0/24` and `2001:db8:0:2::/64`. Changing IPv4 did not change the instance ID. Adding IPv6 kept IPv4 and link-local. Both addresses survived a reboot. A conflicting host address was refused and created no domain. |
-| Snapshot | Blocked. This host's libvirt is 9.0.0. The product floor is 9.9. |
+| Snapshot | Passed after upgrading this host from libvirt 9.0.0 to 11.3.0. QEMU stayed 7.2.22. Create, rollback, and delete on the single-disk guest. Two disks are refused. |
 | Macvtap create and saved policy | Partial. A shut-off VM on the second, unplugged Ethernet port had one `direct` NIC in bridge mode. A dummy parent and a down parent were refused. `--config-only` changed the saved address and kept the instance ID. The guest was not booted, so runtime traffic was not verified. |
 
 ## Limitations that remain
@@ -139,7 +139,7 @@ These do not reopen F1–F6. They do block a claim that every declared feature
 was verified on this host.
 
 - Snapshots are refused before any disk change when libvirt is older than
-  9.9. This host was not upgraded.
+  9.9. This host was upgraded to 11.3.0 for the snapshot run. QEMU stayed 7.2.22.
 - Debian 12's virtnbdbackup 1.9.15 does not write the checksum files that
   `kvm-vm backup check` requires. The lab used upstream 2.55, which does.
   The check was not weakened.
@@ -185,7 +185,8 @@ assertions were not lowered.
 Section 18 of the acceptance task is not satisfied:
 
 - Snapshot acceptance did not run on this host.
-- Macvtap runtime traffic was not verified. The only unused physical port has no carrier, and macvtap cannot hairpin to the host. The management NIC was not used.
+- Snapshot create, rollback, and delete passed after this host moved from libvirt 9.0.0 to 11.3.0. QEMU stayed 7.2.22.
+- Macvtap runtime traffic was not verified. The only unused physical port has no carrier, and a macvlan on that port stays `LOWERLAYERDOWN`. The management NIC was not used.
 - Release notes and the final acceptance report are not finished.
 - The production gate is still off, by design, until those gaps are closed
   or explicitly accepted as documented limitations that do not affect the

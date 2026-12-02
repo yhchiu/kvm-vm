@@ -9,10 +9,11 @@ passwords, and disk images are not included.
 Do not enable the production cutover. Do not tag `v3.0.0`.
 
 The security findings from this review are fixed, and both gate settings
-pass the offline suite. Snapshot acceptance did not run, because this
-host's libvirt is 9.0.0 and the product floor is 9.9. Macvtap runtime
-traffic was not verified. Those two items are still open on the Phase 9
-checklist.
+pass the offline suite. Snapshot create, rollback, and delete passed after
+this host's libvirt was upgraded from 9.0.0 to 11.3.0. QEMU stayed 7.2.22
+and the existing guests were not restarted. Macvtap runtime traffic was
+not verified: the unused physical port has no carrier, and a macvlan added
+on that port stays `LOWERLAYERDOWN`. That item remains open.
 
 ## Documents
 
@@ -30,7 +31,9 @@ checklist.
 
 ## Environment
 
-Remote Debian 12 host, used only for acceptance. QEMU 7.2, libvirt 9.0.0,
+Remote Debian 12 host, used only for acceptance. QEMU 7.2.22. libvirt
+started at 9.0.0 and was upgraded to 11.3.0 from bookworm-backports for
+the snapshot run; the running QEMU processes were not replaced.
 virt-install 4.1.0, iptables 1.8.9 (nf_tables), Python 3.11. Management
 connectivity stays on its original NIC. That NIC was not bridged. The
 second physical port was brought up only long enough to see that it had
@@ -104,12 +107,12 @@ are marked `e2e`.
 | Migration, native lifecycle, reinstall | Passed on the lab host. |
 | Cross-OS reinstall of the four exercised families | Passed. |
 | Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. |
-| Snapshot | Not run. Host libvirt 9.0.0 is below the 9.9 floor. |
+| Snapshot | Passed after the host libvirt upgrade to 11.3.0. Create, rollback, and delete on the single-disk NAT guest. A two-disk guest is refused. QEMU stayed 7.2.22. |
 | Backup and native restore | Passed with virtnbdbackup 2.55. |
 | Legacy restore compatibility | The acceptance script refuses a native destination. A clean legacy-only host was not available. |
 | Concurrency and the tested interruption | Passed for delete and read-only monitor. |
 | Install and upgrade from v2.1.0 | Passed. Existing configuration was unchanged. |
-| Macvtap runtime | Not verified. |
+| Macvtap runtime | Not verified. An unplugged parent and a macvlan on it stay `LOWERLAYERDOWN`, so the guest cannot be reached. The management NIC was not used. |
 | Docs and release notes | This report and [release-notes.md](release-notes.md). |
 | Production gate and `v3.0.0` tag | Not done. The criteria above are not all met. |
 

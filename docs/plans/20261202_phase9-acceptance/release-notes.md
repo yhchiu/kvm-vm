@@ -47,7 +47,8 @@ and state v1 archived before `migrate activate`.
 ## Known limits
 
 - Snapshots refuse to start when libvirt is older than 9.9. That check
-  happens before any disk change.
+  happens before any disk change. On this lab host, create, rollback, and
+  delete passed only after libvirt 11.3.0 was installed. QEMU remained 7.2.22.
 - `kvm-vm backup check` requires virtnbdbackup checksum files. Debian 12's
   1.9.15 package does not write them. 2.55 does.
 - Native drift reports seed ISO contents as `UNKNOWN`.
@@ -57,10 +58,10 @@ and state v1 archived before `migrate activate`.
 
 ## Why this is not v3.0.0
 
-The lab host used for Phase 9 runs libvirt 9.0.0, so snapshot create,
-rollback, and delete were not executed there. Macvtap traffic was not
-verified: the only unused physical port has no carrier, and the
-management NIC was not used. Those gaps are recorded in
-[the acceptance report](acceptance-report.md). The production gate stays
-off until they are accepted as limits of the supported range or covered
-on a host that can run them.
+Snapshot create, rollback, and delete passed on the lab host after
+libvirt 11.3.0 was installed. QEMU stayed 7.2.22. Macvtap traffic was not
+verified: the only unused physical port has no carrier, a macvlan on that
+port does not deliver frames, and the management NIC was not used. The
+production gate stays off until that gap is accepted as a limit of this
+host or covered on a cabled parent. See
+[the acceptance report](acceptance-report.md).
