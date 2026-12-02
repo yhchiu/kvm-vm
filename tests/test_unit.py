@@ -22,6 +22,8 @@ import pytest
 
 from importlib.machinery import SourceFileLoader
 
+from legacy_seed import seed_legacy_state
+
 # Import kvm-vm as a module despite the extensionless and hyphenated filename.
 _SCRIPT = Path(__file__).resolve().parent.parent / "kvm-vm"
 _loader = SourceFileLoader("kvm_vm", str(_SCRIPT))
@@ -1048,7 +1050,10 @@ def reinstall_machine(tmp_path, monkeypatch):
     for filename in ("seed.img", "user-data", "meta-data", "network-config"):
         (cdir / filename).write_bytes(b"original " + filename.encode())
     definition = kvm_vm.DEF_DIR / "test01.yaml"
-    kvm_vm.save_state(cfg, disk, {}, "original-instance", definition)
+    seed_legacy_state(kvm_vm, cfg, disk, {}, "original-instance", definition)
+    # Unmigrated VM. Legacy create, clone and reinstall stay on effective YAML.
+    # Native publication is covered by the native lifecycle tests.
+    monkeypatch.setattr(kvm_vm, "NATIVE_CUTOVER_ENABLED", False)
     clone_definition = tmp_path / "clone.yaml"
     clone_cfg = dict(cfg, vm=dict(cfg["vm"], name="clone01"))
     kvm_vm.yaml_dump(clone_definition, clone_cfg)
@@ -1581,7 +1586,7 @@ def test_storage_directories_override_umask_only_for_new_directories(tmp_path, m
 def test_clone_can_replace_stale_target_state(reinstall_machine):
     machine = reinstall_machine
     cfg = kvm_vm.yaml_load(Path(machine["args"].definition))
-    kvm_vm.save_state(cfg, kvm_vm.VM_DIR / "clone01.qcow2", {}, "stale", Path(machine["args"].definition))
+    seed_legacy_state(kvm_vm, cfg, kvm_vm.VM_DIR / "clone01.qcow2", {}, "stale", Path(machine["args"].definition))
     machine["install_succeeds"] = True
     assert kvm_vm.cmd_clone(machine["args"]) == 0
     assert kvm_vm.load_state("clone01")["instance_id"] != "stale"
@@ -1758,7 +1763,9 @@ def stale_create(tmp_path, monkeypatch):
     definition = tmp_path / "vm.yaml"
     kvm_vm.yaml_dump(definition, _minimal_raw())
     disk = kvm_vm.VM_DIR / "test01.qcow2"
-    kvm_vm.save_state(kvm_vm.normalize_definition(_minimal_raw()), disk, {}, "old", definition)
+    # These cases cover legacy stale-state replacement. Native create refuses it.
+    seed_legacy_state(kvm_vm, kvm_vm.normalize_definition(_minimal_raw()), disk, {}, "old", definition)
+    monkeypatch.setattr(kvm_vm, "NATIVE_CUTOVER_ENABLED", False)
     manifest = kvm_vm.STATE_DIR / "test01.json"
     for func in ("require_commands", "require_cloud_seed_generator", "validate_network_attachment",
                  "resolve_ssh_keys", "restore_selinux", "define_vm"):
@@ -1770,6 +1777,34 @@ def stale_create(tmp_path, monkeypatch):
     monkeypatch.setattr(kvm_vm, "make_disk_from_base", lambda base, target, size: target.write_bytes(b"new disk"))
     monkeypatch.setattr(kvm_vm, "make_cloud_files", lambda *args, **kwargs: (None, None, None, "new"))
     return kvm_vm.build_parser().parse_args(["create", str(definition), "--no-start", "--yes"]), manifest, disk
+
+
+def test_native_create_refuses_stale_state(stale_create, monkeypatch, tmp_path):
+    args, manifest, disk = stale_create
+    original = manifest.read_bytes()
+    provisioning = tmp_path / "provisioning"
+    provisioning.mkdir(mode=0o700)
+    monkeypatch.setattr(kvm_vm, "PROVISIONING_DIR", provisioning)
+    monkeypatch.setattr(kvm_vm, "NATIVE_CUTOVER_ENABLED", True)
+    with pytest.raises(kvm_vm.KVMError, match="Existing managed state"):
+        kvm_vm.cmd_create(args)
+    assert manifest.read_bytes() == original
+    assert not disk.exists()
+    assert not list(provisioning.iterdir())
+
+
+def test_legacy_reinstall_keeps_v1_when_cutover_is_enabled(reinstall_machine, monkeypatch):
+    machine = reinstall_machine
+    machine.update(failure=None, install_succeeds=True)
+    provisioning = machine["root"] / "provisioning"
+    provisioning.mkdir(mode=0o700)
+    monkeypatch.setattr(kvm_vm, "PROVISIONING_DIR", provisioning)
+    monkeypatch.setattr(kvm_vm, "NATIVE_CUTOVER_ENABLED", True)
+    assert kvm_vm.cmd_reinstall(machine["args"]) == 0
+    state = json.loads((kvm_vm.STATE_DIR / "test01.json").read_text())
+    assert state["version"] == 1
+    assert (kvm_vm.DEF_DIR / "test01.yaml").is_file()
+    assert not (provisioning / "test01.yaml").exists()
 
 
 def test_create_replaces_state_when_domain_and_artifacts_are_absent(stale_create):

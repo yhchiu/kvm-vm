@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from legacy_seed import seed_legacy_state
+
 _SCRIPT = Path(__file__).resolve().parent.parent / "kvm-vm"
 _loader = SourceFileLoader("kvm_vm_snapshot", str(_SCRIPT))
 _spec = importlib.util.spec_from_loader("kvm_vm_snapshot", _loader)
@@ -54,7 +56,7 @@ class Host:
             "cloud_init": {"ssh_authorized_keys": ["ssh-ed25519 AAAA test@test"]},
         })
         self.definition = kvm_vm.DEF_DIR / "test01.yaml"
-        kvm_vm.save_state(cfg, self.base, {}, "original-instance", self.definition)
+        seed_legacy_state(kvm_vm, cfg, self.base, {}, "original-instance", self.definition)
         self.manifest = kvm_vm.STATE_DIR / "test01.json"
         self.root = root
         self.power = "running"

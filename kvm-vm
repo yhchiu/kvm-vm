@@ -2295,7 +2295,14 @@ def native_state_bytes(state: Dict[str, Any]) -> bytes:
     return (json.dumps(state, indent=2, sort_keys=True) + "\n").encode()
 
 
-def save_state(cfg: Dict[str, Any], disk: Path, source: Dict[str, Any], instance_id: str, original_def: Path) -> None:
+def save_state(cfg: Dict[str, Any], disk: Path, source: Dict[str, Any], instance_id: str, original_def: Path,
+               *, publish_native: Optional[bool] = None) -> None:
+    """Record a new VM. publish_native follows the cutover gate unless set.
+
+    Legacy reinstall must pass False. It has already undefined the domain, so
+    switching that VM onto the native contract in the same step would make a
+    native validation failure leave the guest undefined.
+    """
     name = cfg["vm"]["name"]
     effective_def = DEF_DIR / f"{name}.yaml"
     state = {
@@ -2311,7 +2318,8 @@ def save_state(cfg: Dict[str, Any], disk: Path, source: Dict[str, Any], instance
         "instance_id": instance_id,
         "source": source,
     }
-    if NATIVE_CUTOVER_ENABLED:
+    use_native = NATIVE_CUTOVER_ENABLED if publish_native is None else publish_native
+    if use_native:
         validate_native_directories()
         policy = project_provisioning(cfg, original_def.parent)
         root = read_domain_config(name)
@@ -3927,7 +3935,9 @@ def cmd_reinstall(args: argparse.Namespace) -> int:
         if extra_disks and not args.no_start and cfg["vm"]["start"]:
             run(["virsh", "-c", LIBVIRT_URI, "start", name])
         orig_def = Path(state["definition_source"]) if state and state.get("definition_source") else def_path
-        save_state(cfg, disk, {"type": "base-image", "path": str(base)}, instance_id, orig_def)
+        # Keep the legacy contract. Native reinstall is selected earlier from state v2.
+        save_state(cfg, disk, {"type": "base-image", "path": str(base)}, instance_id, orig_def,
+                   publish_native=False)
         completed = True
     except (Exception, KeyboardInterrupt):
         # Reinstall operates on an existing VM. Its disk and cloud-init files

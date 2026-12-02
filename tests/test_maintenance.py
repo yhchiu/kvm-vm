@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import pytest
 
+from legacy_seed import seed_legacy_state
+
 _loader = importlib.machinery.SourceFileLoader("maintenance_kvm_vm", str(Path(__file__).resolve().parents[1] / "kvm-vm"))
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
 kvm = importlib.util.module_from_spec(_spec)
@@ -193,7 +195,7 @@ def live_vm(tmp_path, monkeypatch):
         monkeypatch.setattr(kvm, key, directory)
     effective = cfg()
     definition = kvm.DEF_DIR / "test01.yaml"
-    kvm.save_state(effective, tmp_path / "disk.qcow2", {}, "instance", definition)
+    seed_legacy_state(kvm, effective, tmp_path / "disk.qcow2", {}, "instance", definition)
     definition.chmod(0o640)
     monkeypatch.setattr(kvm, "require_commands", lambda commands: None)
     monkeypatch.setattr(kvm, "domain_exists", lambda name: True)

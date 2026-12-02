@@ -63,8 +63,20 @@ def test_native_save_state_has_no_effective_yaml(host, monkeypatch):
     assert set(vm.read_provisioning('web')) == {'version','image','network','cloud_init'}
 
 
-def test_gate_is_still_closed(host):
-    assert not vm.NATIVE_CUTOVER_ENABLED
+def test_gate_is_still_closed(host, monkeypatch):
+    """Closed builds refuse activation. Open builds still require a fresh stage.
+
+    The default follows NATIVE_CUTOVER_ENABLED. Forcing the gate closed keeps
+    the production refusal covered after the lab or release build turns it on.
+    """
+    if vm.NATIVE_CUTOVER_ENABLED:
+        with pytest.raises(vm.KVMError, match='staged migration'):
+            vm.activate_native_migration('web')
+    else:
+        assert not vm.NATIVE_CUTOVER_ENABLED
+        with pytest.raises(vm.KVMError, match='not active'):
+            vm.activate_native_migration('web')
+    monkeypatch.setattr(vm, 'NATIVE_CUTOVER_ENABLED', False)
     with pytest.raises(vm.KVMError, match='not active'):
         vm.activate_native_migration('web')
 
