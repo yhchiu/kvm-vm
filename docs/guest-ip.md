@@ -123,6 +123,9 @@ hashes stayed unchanged, and the staged seed was kept until the guest
 was deleted. Forcing the first live CD-ROM insert to fail, after the
 guest and provisioning already had the new address, restored the original
 media. The canonical seed hashes and the instance ID stayed the same.
+One extra static route that was not the default route stayed in the
+rewritten netplan file and in the guest routing table when the managed
+IPv4 address changed.
 Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
