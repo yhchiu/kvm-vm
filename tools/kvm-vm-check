@@ -180,8 +180,11 @@ def parse_domain(xml):
 
 
 def disk_signature(d):
+    # libvirt adds source index only on the running domain. It is not a
+    # persistent disk setting, so it must not look like configuration drift.
+    attrs = {k: v for k, v in d.get('source_attributes', {}).items() if k != 'index'}
     return tuple(d.get(k) for k in ('target', 'bus', 'kind', 'format', 'source', 'discard',
-                                    'detect_zeroes', 'discard_no_unref', 'cache', 'readonly', 'external_data', 'backing')) + (tuple(sorted(d.get('source_attributes', {}).items())),)
+                                    'detect_zeroes', 'discard_no_unref', 'cache', 'readonly', 'external_data', 'backing')) + (tuple(sorted(attrs.items())),)
 
 
 def config_signature(vm):

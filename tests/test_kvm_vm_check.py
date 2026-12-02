@@ -43,6 +43,12 @@ class CheckerTest(unittest.TestCase):
     def test_changed_xml(self):
         self.assertNotEqual(c.config_signature(c.parse_domain(XML)), c.config_signature(c.parse_domain(XML.replace('discard="unmap"', 'discard="ignore"'))))
 
+    def test_runtime_source_index_is_not_drift(self):
+        live = XML.replace('<source file="/a&amp;b.qcow2"/>', '<source file="/a&amp;b.qcow2" index="2"/>', 1)
+        self.assertEqual(c.config_signature(c.parse_domain(XML)), c.config_signature(c.parse_domain(live)))
+        moved = XML.replace('/a&amp;b.qcow2', '/other.qcow2', 1)
+        self.assertNotEqual(c.config_signature(c.parse_domain(XML)), c.config_signature(c.parse_domain(moved)))
+
     def test_thin_policy(self):
         pool = dict(vg_name='vg', lv_name='pool', segtype='thin-pool', discards='passdown')
         thin = dict(vg_name='vg', lv_name='lv', segtype='thin', pool_lv='pool')
