@@ -67,6 +67,15 @@ and state v1 archived before `migrate activate`.
   written. The same set, copied with timestamps kept, restored on a
   second libvirt in a nested KVM host. The restored VM stayed shut off
   with autostart disabled until it was started on that host's own NAT.
+- The legacy acceptance restore defines a domain again without its watchdog
+  only when the destination reports an unknown watchdog model. Libvirt 11
+  can add an itco watchdog that libvirt 9 refuses. Other define errors are
+  not rewritten. Product native restore still defines the captured XML
+  unchanged.
+- The legacy acceptance restore creates disk and cloud directories mode
+  0755. A 0700 directory left by umask 077 cannot be traversed by the QEMU
+  user. A clean nested host then booted the restored guest. That guest was
+  not migrated to native before the nested host was deleted.
 
 ## Why this is not v3.0.0
 

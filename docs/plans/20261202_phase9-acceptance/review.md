@@ -126,6 +126,7 @@ production tree and keeps the gate off.
 | Native clone and concurrent delete | Passed. The copy had a new UUID, MAC, instance ID, and no backing file. One delete took the lifecycle lock; the other was refused. The source disk and SSH session stayed. |
 | Maintenance and password reset | Passed. Policy is stored in provisioning. The new password was written to a mode `0600` file and was not printed. SSH key login still worked. |
 | Backup and native restore | Passed with virtnbdbackup 2.55. A bad checksum was rejected. Restore left the VM shut off with autostart off, then boot kept the UUID, instance ID, and guest marker. |
+| Legacy full restore | Passed on a clean nested host with the gate off. Libvirt 9 rejected an itco watchdog added by libvirt 11. The acceptance script removed that watchdog only after that error and created the disk and cloud directories mode 0755. Identity matched. The restored guest was deleted with the nested host and was not migrated to native. |
 | Drift | Passed with zero mismatches. `--strict` exits 3 because each native seed ISO is `UNKNOWN`. |
 | NAT pin, forward, exporter, identity | Passed. The exporter listened on `127.0.0.1` only. |
 | Install and upgrade | Passed. v2.1.0 install, then two current installs, left provisioning, state, and definitions byte-for-byte unchanged. A custom prefix kept an administrator file. Provisioning mode was `0700`. |
@@ -152,6 +153,10 @@ was verified on this host.
   provisioning file, state file, and migration stage. The operator must move
   those aside first. A later run restored the sealed set on a second
   libvirt in a nested KVM host instead of moving the live guest aside.
+  Product native restore still defines the captured domain XML unchanged.
+  A destination that cannot name a watchdog model, such as itco on libvirt 9,
+  stops at define. The legacy acceptance script retries once without that
+  watchdog; the product command does not.
   `virsh checkpoint-delete` also fails while the domain is shut off;
   `virsh undefine --checkpoints-metadata` removes the metadata without
   deleting backup files.
@@ -179,6 +184,7 @@ of `tests -m 'not e2e'`.
 | Both gates, forward fix | `cd0fad7` / `f2f08b4` | 1301 passed, 4 skipped, 31 deselected |
 | Both gates, current trees | `bb41ead` / `14155a8` | 1303 passed, 4 skipped, 31 deselected |
 | Both gates, disk-index fix | `ba11dc1` / `a7f7ab5` | 1304 passed, 4 skipped, 31 deselected |
+| Both gates, legacy restore script | `ecb4878` / `cd109d3` | 1305 passed, 4 skipped, 31 deselected |
 
 Four skips are optional host packages or a live bridge test that is off
 unless `KVM_VM_BRIDGE_LIVE=1`. Thirty-one deselected tests are marked `e2e`

@@ -112,6 +112,15 @@ SSH is the one to trust.
   Machine type and disk paths already matched. The checker now ignores
   that index. Both running guests then match their inactive XML, and a
   changed disk path still counts as drift.
+- A legacy full backup of a disposable state v1 guest restored on a clean
+  nested host. Its provisioning directory was empty and its kvm-vm gate was
+  off. Identity, vCPU, memory, and guest data matched. Libvirt 11 had added
+  an itco watchdog that the destination's libvirt 9 refused to define. The
+  acceptance script removed that watchdog only after the define error named
+  an unknown model, and it created the disk and cloud directories mode 0755
+  so the QEMU user could traverse them. Boot to SSH took 35.4 s. The source
+  guest and the nested host were deleted afterward. That restored guest was
+  not migrated to native.
 
 Host reboot was not part of this run. Synchronous libvirt hooks still do
 not take the lifecycle lock.
@@ -128,8 +137,11 @@ the rows together.
 | `cd0fad7` / lab `f2f08b4` | off and on | 1301 passed, 4 skipped, 31 deselected |
 | `bb41ead` / lab `14155a8` | off and on | 1303 passed, 4 skipped, 31 deselected |
 | `ba11dc1` / lab `a7f7ab5` | off and on | 1304 passed, 4 skipped, 31 deselected |
+| `ecb4878` / lab `cd109d3` | off and on | 1305 passed, 4 skipped, 31 deselected |
 
-`ba11dc1` is the checker fix above. Four skips are
+`ba11dc1` is the checker fix above. `ecb4878` is the legacy restore script
+fix: an unknown watchdog is dropped only after the destination rejects it,
+and the restored directories are mode 0755. Four skips are
 optional packages or the live bridge drill. Thirty-one deselected tests
 are marked `e2e`.
 
@@ -138,13 +150,13 @@ are marked `e2e`.
 | Criterion | Status |
 | --- | --- |
 | Independent review | Done. See [review.md](review.md). No open critical or high finding. |
-| Offline suite, gate off and on | Passed at `ba11dc1` / `a7f7ab5`: 1304 passed, 4 skipped, 31 deselected. |
+| Offline suite, gate off and on | Passed at `ecb4878` / `cd109d3`: 1305 passed, 4 skipped, 31 deselected. |
 | Migration, native lifecycle, reinstall | Passed on the lab host. |
 | Cross-OS reinstall of the four exercised families | Passed. |
 | Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. |
 | Snapshot | Passed on libvirt 11.3.0 and QEMU 7.2.22. Native single-disk create, rollback, and delete. Two disks are refused. Legacy state v1 create, rollback, delete, and an offline snapshot also passed. A live delete after that offline snapshot was refused and left the recovery point unchanged; shutdown and delete then kept the new guest file. Migration prepare was blocked while the snapshot existed. |
 | Backup and native restore | Passed with virtnbdbackup 2.55. Full and incremental checks both passed. The incremental stream was applied, and the earlier full point was reconstructed on its own; `qemu-img check` found no errors. The same sealed point was then restored on a second libvirt inside a nested KVM host. It came up shut off, with autostart disabled, and kept the original UUID, MAC, and instance id. After boot on that host's own NAT, SSH and the guest agent worked. The backup's marker file was present. Files written on the source after that backup were absent. The source guest was not modified, and the nested host was deleted afterward. |
-| Legacy restore compatibility | The acceptance script refuses a native destination. A clean legacy-only host was not available. |
+| Legacy restore compatibility | Passed on a clean nested host with the gate off. The acceptance script still refuses a destination that already has native provisioning or state. Libvirt 9 rejected an itco watchdog added by libvirt 11; the script defined the domain without that watchdog and warned. Disk and cloud directories were mode 0755. The restored guest was deleted with the nested host and was not migrated to native. |
 | Concurrency and the tested interruption | Passed. Delete, snapshot create, and a held lifecycle lock refuse the other writers. SIGKILL, SIGINT, and a read-only SIGTERM were recovered without changing the two long-running guests. |
 | Install and upgrade from v2.1.0 | Passed. Existing configuration was unchanged. |
 | Macvtap runtime | Not verified. An unplugged parent and a macvlan on it stay `LOWERLAYERDOWN`, so the guest cannot be reached. The management NIC was not used. |
