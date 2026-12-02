@@ -71,6 +71,46 @@ def test_restore_main_checks_the_chain_through_cli(tmp_path, monkeypatch, point,
     assert any(c[0] == "virtnbdrestore" for c in calls) == accepted
 
 
+def test_native_set_without_legacy_config_refuses_before_restore(tmp_path, monkeypatch):
+    management = tmp_path / "points" / "1" / "management"
+    management.mkdir(parents=True)
+    (management / "management.json").write_text("{}\n", encoding="utf-8")
+    (management / "provisioning.yaml").write_text("version: 2\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["restore", "--set", str(tmp_path), "--key", str(tmp_path / "key"),
+                                      "--name", "restore-preflight-test", "--point", "1"])
+    monkeypatch.setattr(restore.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(restore.os, "umask", lambda mode: 0)
+    calls = []
+
+    def external(command, **kwargs):
+        calls.append(list(command))
+        if command[0] == "sha256sum":
+            return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError(command)
+
+    monkeypatch.setattr(subprocess, "run", external)
+    with pytest.raises(RuntimeError, match="not enabled by default"):
+        restore.main()
+    assert [call[0] for call in calls] == ["sha256sum"]
+
+
+def test_legacy_point_missing_config_refuses_clearly(tmp_path, monkeypatch):
+    (tmp_path / "points" / "1" / "management").mkdir(parents=True)
+    monkeypatch.setattr(sys, "argv", ["restore", "--set", str(tmp_path), "--key", str(tmp_path / "key"),
+                                      "--name", "restore-preflight-test", "--point", "1"])
+    monkeypatch.setattr(restore.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(restore.os, "umask", lambda mode: 0)
+
+    def external(command, **kwargs):
+        if command[0] == "sha256sum":
+            return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError(command)
+
+    monkeypatch.setattr(subprocess, "run", external)
+    with pytest.raises(RuntimeError, match="missing config.json"):
+        restore.main()
+
+
 def test_restore_destination_checks_uuid_mac_and_local_static_ip(tmp_path, monkeypatch):
     mgmt = tmp_path / "management"
     mgmt.mkdir()

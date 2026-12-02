@@ -282,6 +282,19 @@ def require_legacy_only_destination(state_dir, provisioning_dir):
             raise RuntimeError("Legacy restore requires a legacy-only destination: " + str(path))
 
 
+def load_point_config(path):
+    """Read one legacy recovery-point description. A symlink is not a config file."""
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("Legacy recovery point is missing config.json")
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("Legacy recovery point config.json is unreadable") from exc
+    if not isinstance(config, dict):
+        raise RuntimeError("Legacy recovery point config.json is unreadable")
+    return config
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--set", required=True, type=Path, help="Transferred recovery-set directory")
@@ -312,17 +325,21 @@ def main():
     if args.single:
         management, expected_file, until = recovery / "management", recovery / "management" / "guest-expected.txt", []
         config = None
+        config_path = None
     else:
         point_dir = recovery / "points" / str(args.point)
         management, expected_file = point_dir / "management", point_dir / "guest-expected.txt"
         until = ["--until", "virtnbdbackup.%d" % args.point]
-        config = json.loads((point_dir / "config.json").read_text())
+        config_path = point_dir / "config.json"
+        config = None
     backup = recovery / "backup"
     native_artifacts = (management / "management.json", management / "provisioning.yaml")
     is_native = any(path.exists() or path.is_symlink() for path in native_artifacts)
     if is_native:
         if not args.native:
             raise RuntimeError("Native management restore is not enabled by default; use --native after v3 cutover")
+        if config_path is not None and config_path.is_file() and not config_path.is_symlink():
+            config = load_point_config(config_path)
         machine, emulator = host_machine_and_emulator()
         command = ["kvm-vm", "backup", "restore-native", name, str(recovery), "--machine", machine,
                    "--emulator", emulator, "--yes"]
@@ -337,6 +354,8 @@ def main():
         return verify_restored_guest(args, management, expected_file, config, defined, restore_seconds, native=True)
     if args.native:
         raise RuntimeError("Legacy recovery set: restore as v1 and migrate separately")
+    if config_path is not None:
+        config = load_point_config(config_path)
     if virsh("domstate", name, check=False).strip() or Path("/var/lib/kvm-vm/state/%s.json" % name).exists():
         raise RuntimeError("Name conflict on destination: " + name)
     paths = managed_restore_paths(name)
