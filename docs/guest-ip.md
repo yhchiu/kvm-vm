@@ -125,7 +125,10 @@ guest and provisioning already had the new address, restored the original
 media. The canonical seed hashes and the instance ID stayed the same.
 One extra static route that was not the default route stayed in the
 rewritten netplan file and in the guest routing table when the managed
-IPv4 address changed.
+IPv4 address changed. Making the provisioning file immutable caused
+the save to fail after the guest already had the new address. Retrying
+the same command saved that provisioning and updated the seed. The
+`user-data` and `meta-data` hashes stayed the same.
 Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
