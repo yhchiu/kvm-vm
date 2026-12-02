@@ -74,6 +74,13 @@ SSH is the one to trust.
 - Two deletes of the same clone: one holds the lifecycle lock and deletes
   only that clone; the other is refused. The source disk and SSH session
   stay.
+- Two snapshot creates of one shut-off VM: one creates the snapshot, and
+  the other is refused because it does not hold the lifecycle lock. The
+  snapshot is then deleted.
+- `SIGKILL` during snapshot create leaves the lifecycle lock and an empty
+  record directory. The disk stays the original image, and libvirt has no
+  snapshot. After the dead process is confirmed, removing that lock lets
+  `snapshot delete` remove the record.
 - `SIGTERM` to a read-only `monitor` process exits 143 and leaves the
   guests running.
 - A full backup started while a native snapshot existed. Snapshot delete
