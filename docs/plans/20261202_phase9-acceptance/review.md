@@ -130,8 +130,8 @@ production tree and keeps the gate off.
 | NAT pin, forward, exporter, identity | Passed. The exporter listened on `127.0.0.1` only. |
 | Install and upgrade | Passed. v2.1.0 install, then two current installs, left provisioning, state, and definitions byte-for-byte unchanged. A custom prefix kept an administrator file. Provisioning mode was `0700`. |
 | Bridge static IPv4 and IPv6 | Passed on an isolated bridge using documentation addresses `192.0.2.0/24` and `2001:db8:0:2::/64`. Changing IPv4 did not change the instance ID. Adding IPv6 kept IPv4 and link-local. Both addresses survived a reboot. A conflicting host address was refused and created no domain. |
-| Snapshot | Passed after upgrading this host from libvirt 9.0.0 to 11.3.0. QEMU stayed 7.2.22. Create, rollback, and delete on the single-disk guest. Two disks are refused. |
-| Macvtap create and saved policy | Partial. A shut-off VM on the second, unplugged Ethernet port had one `direct` NIC in bridge mode. A dummy parent and a down parent were refused. `--config-only` changed the saved address and kept the instance ID. The guest was not booted, so runtime traffic was not verified. |
+| Snapshot | Passed after upgrading this host from libvirt 9.0.0 to 11.3.0. QEMU stayed 7.2.22. Native create, rollback, and delete. Two disks are refused. Legacy state v1 create, rollback, delete, and offline create passed. Live delete after a later boot was refused without changing the recovery point. |
+| Macvtap create and saved policy | Partial. A shut-off VM on the second, unplugged Ethernet port had one `direct` NIC in bridge mode. A dummy parent and a down parent were refused. `--config-only` changed the saved address and kept the instance ID. A later boot could not pass traffic: the port has no carrier, and a macvlan on it stays `LOWERLAYERDOWN`. |
 
 ## Limitations that remain
 

@@ -211,7 +211,9 @@ the disk directory, and keep Snapshots short-lived.
 
 ## AppArmor hosts
 
-On Debian 13 (libvirt 11.3), when QEMU starts with a Snapshot already in place
+On Debian 13 (libvirt 11.3), and on the Debian 12 lab host after it was
+upgraded to libvirt 11.3.0 with QEMU 7.2.22, when QEMU starts with a Snapshot
+already in place
 (a VM shut down and started again, a host reboot, or a Snapshot of a shut off
 VM), libvirt's generated AppArmor profile contains `deny "<recovery-point disk>"
 w`. libvirt then cannot commit the overlay while the VM runs, and its own

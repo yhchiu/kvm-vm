@@ -107,7 +107,7 @@ are marked `e2e`.
 | Migration, native lifecycle, reinstall | Passed on the lab host. |
 | Cross-OS reinstall of the four exercised families | Passed. |
 | Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. |
-| Snapshot | Passed after the host libvirt upgrade to 11.3.0. Create, rollback, and delete on the single-disk NAT guest. A two-disk guest is refused. QEMU stayed 7.2.22. |
+| Snapshot | Passed on libvirt 11.3.0 and QEMU 7.2.22. Native single-disk create, rollback, and delete. Two disks are refused. Legacy state v1 create, rollback, delete, and an offline snapshot also passed. A live delete after that offline snapshot was refused and left the recovery point unchanged; shutdown and delete then kept the new guest file. Migration prepare was blocked while the snapshot existed. |
 | Backup and native restore | Passed with virtnbdbackup 2.55. |
 | Legacy restore compatibility | The acceptance script refuses a native destination. A clean legacy-only host was not available. |
 | Concurrency and the tested interruption | Passed for delete and read-only monitor. |
