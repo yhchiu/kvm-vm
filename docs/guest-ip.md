@@ -112,7 +112,11 @@ an ACPI shutdown and start. ifupdown kept both during an IPv4 change.
 NetworkManager kept the static IPv6 address; link-local remained, but its
 interface identifier changed, and the verified-address line omitted IPv6 while
 duplicate-address detection was still tentative. `--no-seed-update` left the
-seed hashes unchanged. `--config-only` did not change the running addresses.
+seed hashes unchanged. `--config-only` did not change the running addresses. Static to DHCP and
+DHCP to static were checked with dnsmasq bound only to the isolated bridge.
+A changed static address was still in effect after native reinstall; a
+running guest must pass `--force`. The UUID and MAC stayed the same, and
+the reinstall received a new instance ID.
 Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
