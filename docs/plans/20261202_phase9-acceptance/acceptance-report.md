@@ -98,6 +98,16 @@ SSH is the one to trust.
   its checkpoint was retired.
 - A forward that cannot be applied rolls the saved config back. The live
   successful forward was removed after the handshake check.
+- While a lifecycle lock was held, snapshot create, native restore,
+  migration prepare, clone, reinstall, delete, maintenance, and password
+  reset were refused. `kvm-vm-nat-ip pin`, `kvm-vm-forward set`, and
+  `kvm-vm-ip set` were refused as well, including the installed copies.
+  No password file was written. Network XML, state, provisioning, and the
+  domain list were unchanged, and the lock was removed afterward.
+- The host audit warning came from libvirt's runtime disk `index`.
+  Machine type and disk paths already matched. The checker now ignores
+  that index. Both running guests then match their inactive XML, and a
+  changed disk path still counts as drift.
 
 Host reboot was not part of this run. Synchronous libvirt hooks still do
 not take the lifecycle lock.
@@ -113,8 +123,9 @@ the rows together.
 | `67a590b` (`v2.1.0`) | off | 1142 passed, 4 skipped, 31 deselected |
 | `cd0fad7` / lab `f2f08b4` | off and on | 1301 passed, 4 skipped, 31 deselected |
 | `bb41ead` / lab `14155a8` | off and on | 1303 passed, 4 skipped, 31 deselected |
+| `ba11dc1` / lab `a7f7ab5` | off and on | 1304 passed, 4 skipped, 31 deselected |
 
-Later commits on this branch are documentation only. Four skips are
+`ba11dc1` is the checker fix above. Four skips are
 optional packages or the live bridge drill. Thirty-one deselected tests
 are marked `e2e`.
 
@@ -130,7 +141,7 @@ are marked `e2e`.
 | Snapshot | Passed on libvirt 11.3.0 and QEMU 7.2.22. Native single-disk create, rollback, and delete. Two disks are refused. Legacy state v1 create, rollback, delete, and an offline snapshot also passed. A live delete after that offline snapshot was refused and left the recovery point unchanged; shutdown and delete then kept the new guest file. Migration prepare was blocked while the snapshot existed. |
 | Backup and native restore | Passed with virtnbdbackup 2.55. Full and incremental checks both passed. The incremental stream was applied, and the earlier full point was reconstructed on its own; `qemu-img check` found no errors. The booted restore remains the later native set. |
 | Legacy restore compatibility | The acceptance script refuses a native destination. A clean legacy-only host was not available. |
-| Concurrency and the tested interruption | Passed for delete and read-only monitor. |
+| Concurrency and the tested interruption | Passed. Delete, snapshot create, and a held lifecycle lock refuse the other writers. SIGKILL, SIGINT, and a read-only SIGTERM were recovered without changing the two long-running guests. |
 | Install and upgrade from v2.1.0 | Passed. Existing configuration was unchanged. |
 | Macvtap runtime | Not verified. An unplugged parent and a macvlan on it stay `LOWERLAYERDOWN`, so the guest cannot be reached. The management NIC was not used. |
 | Docs and release notes | This report and [release-notes.md](release-notes.md). |

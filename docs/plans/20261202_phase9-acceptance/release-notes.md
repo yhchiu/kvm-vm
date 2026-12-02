@@ -21,6 +21,9 @@ changes plus the gate set to true.
   removes the partial rules and a config created by that command.
 - The acceptance restore script recognizes a native backup set before it
   looks for the legacy `config.json`.
+- `kvm-vm-check` no longer treats libvirt's runtime disk `index` as a
+  difference between the live domain and its saved configuration. A
+  changed disk path is still reported.
 
 ## What a native VM changes
 

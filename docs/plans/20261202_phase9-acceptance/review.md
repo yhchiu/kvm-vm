@@ -160,9 +160,9 @@ was verified on this host.
 - Macvtap on this host was limited to a shut-off domain on an unplugged
   second port. Guest addresses, reboot persistence, and guest-agent updates
   were not observed. Do not attach that test to the management NIC.
-- The historical host-audit warning that live and persistent machine or disk
-  settings differ was not given a separate root cause. Compared machine type
-  and disk paths matched during later checks.
+- The host-audit warning was libvirt's runtime disk `index` on the live
+  XML. Machine type and disk paths matched. `kvm-vm-check` ignores that
+  index and still reports a real disk-path change.
 
 ## Offline regression
 
@@ -176,6 +176,7 @@ of `tests -m 'not e2e'`.
 | Both gates, before the forward fix | `4d765c1` / lab equivalent | 1300 passed, 4 skipped, 31 deselected |
 | Both gates, forward fix | `cd0fad7` / `f2f08b4` | 1301 passed, 4 skipped, 31 deselected |
 | Both gates, current trees | `bb41ead` / `14155a8` | 1303 passed, 4 skipped, 31 deselected |
+| Both gates, disk-index fix | `ba11dc1` / `a7f7ab5` | 1304 passed, 4 skipped, 31 deselected |
 
 Four skips are optional host packages or a live bridge test that is off
 unless `KVM_VM_BRIDGE_LIVE=1`. Thirty-one deselected tests are marked `e2e`
@@ -186,10 +187,8 @@ assertions were not lowered.
 
 Section 18 of the acceptance task is not satisfied:
 
-- Snapshot acceptance did not run on this host.
 - Snapshot create, rollback, and delete passed after this host moved from libvirt 9.0.0 to 11.3.0. QEMU stayed 7.2.22.
 - Macvtap runtime traffic was not verified. The only unused physical port has no carrier, and a macvlan on that port stays `LOWERLAYERDOWN`. The management NIC was not used.
-- Release notes and the final acceptance report are not finished.
 - The production gate is still off, by design, until those gaps are closed
   or explicitly accepted as documented limitations that do not affect the
   supported range.
