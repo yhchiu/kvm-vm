@@ -179,6 +179,8 @@ IPv6 預設為 `disabled`，其他選項請見[欄位參考](configuration.zh-TW
 - **不檢查的範圍**：不主動往 LAN 發送 ARP／ICMP 探測，無法偵測同 LAN 上其他實體機、路由器或另一台 KVM 宿主機上的 VM（跨主機仍須由管理員／IPAM 維護）。
 - **預建替換機的逃生參數**：若刻意要在原 VM 尚未移除前，先用相同靜態 IP 預建替換機，必須**同時**指定 `--no-start --allow-ip-conflict`（或定義檔為 `vm.start: false` 搭配 `--allow-ip-conflict`）。衝突會降級為警告並讓新 VM 保持關機；若未加上 `--no-start`（新 VM 會立即開機），`--allow-ip-conflict` 會被拒絕。
 
+Phase 9 在隔離 bridge 與一個用完即刪的 NAT 網路上檢查過這項預檢。宿主機自己的位址、關機中的 native guest、開機中的 native guest、legacy 定義，以及 NAT 保留，都會在建立 domain 之前被拒絕。同一個靜態位址接到另一座 bridge 時，dry-run 可以通過。用 libvirt 改掉關機 domain 的 bridge 之後，檢查會跟著新的 bridge。native provisioning 讀不了時會直接失敗，不會退回舊的 effective YAML。停掉 guest agent 不會藏住 provisioning 裡的靜態位址，拒絕在一秒內返回。沒有 `--no-start` 時，`--allow-ip-conflict` 會被拒絕。這項檢查仍然不會探測 LAN 上的其他機器。這次沒有改 Macvtap parent。
+
 ## 查詢 VM 位址
 
 ```bash

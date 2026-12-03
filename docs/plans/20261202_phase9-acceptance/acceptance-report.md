@@ -216,6 +216,28 @@ The default NAT network was not changed.
 `domifaddr` can list a stale DHCP lease first. The address that answers
 SSH is the one to trust.
 
+Local static IP checks were exercised on an isolated bridge with
+documentation addresses, plus one disposable NAT network. Create refused
+the bridge's own IPv4 and IPv6 addresses, the host management address,
+and the default NAT gateway, and it created no domain. A shut-off native
+guest blocked the same IPv4 and IPv6 addresses. The same addresses on a
+second bridge passed dry-run and created nothing. After the guest was
+running, the IPv4 address was still refused. Stopping its guest agent
+did not hide that provisioning claim, and the refusal returned within
+one second. Changing the shut-off domain's bridge in libvirt made the
+old bridge accept a dry-run and made the new bridge refuse the address.
+Unreadable native provisioning failed closed with no new domain, and it
+did not fall back to an effective YAML. After that file was restored, a
+fresh address passed dry-run. A legacy state v1 guest on the same bridge
+made the cutover create refuse that address from the legacy definition.
+A DHCP reservation on the disposable NAT network was refused, and an
+unreserved address there passed dry-run. `--allow-ip-conflict` without
+`--no-start` was refused. With both flags, dry-run warned and created
+nothing. The test guests, both bridges, and the disposable NAT network
+were removed. The default NAT network and the iptables ruleset were
+unchanged. This check does not probe the LAN. Macvtap parent changes
+were not part of this run.
+
 ## Failure recovery and concurrency
 
 - A corrupted virtnbdbackup checksum is rejected. The good sealed set still
@@ -230,8 +252,11 @@ SSH is the one to trust.
   row below.
 - Legacy acceptance restore refuses a native set instead of raising
   `FileNotFoundError`.
-- Creating a VM on the bridge address of the host is refused before a
-  domain exists.
+- Creating a VM on a host-owned address, or on a static address already
+  claimed by a shut-off native guest, a running native guest, a legacy
+  definition, or a NAT reservation, is refused before a domain exists.
+  Unreadable native provisioning fails closed instead of using an old
+  effective YAML.
 - Corrupt provisioning makes drift exit 2. It does not fall back to an
   old effective YAML.
 - Two deletes of the same clone: one holds the lifecycle lock and deletes
@@ -330,7 +355,7 @@ are marked `e2e`.
 | Offline suite, gate off and on | Passed at `ecb4878` / `cd109d3`: 1305 passed, 4 skipped, 31 deselected. |
 | Migration, native lifecycle, reinstall | Passed on the lab host. |
 | Cross-OS reinstall of the four exercised families | Passed. |
-| Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. Debian 12 ifupdown and NetworkManager each accepted one static IPv4 change on an isolated bridge. A later guest kept the other address family when one family changed, including after an ACPI shutdown and start. Static and DHCP transitions passed, and native reinstall kept the updated address. An immutable netplan file made the guest apply fail without changing the running address, provisioning, or canonical seed. A failed live seed insert restored the original CD-ROM and left the canonical seed unchanged while the guest and provisioning already had the new address. A non-default static route stayed in netplan and in the guest routing table when the managed IPv4 address changed. An immutable provisioning file made the save fail after the guest address had changed; retrying the same command then saved the new provisioning and updated the seed. An external snapshot made `kvm-vm-ip set` stop before changing the address, because the overlay was the active disk. A DNS server bound only to the isolated bridge answered one name for the guest before and after an address change. Router advertisements on that bridge gave the guest a global address, and that address plus link-local survived an IPv4 change. A DHCP reservation on a separate libvirt NAT network was pinned, moved, kept across a stop and start of that network, and removed. IPv6 reservations are not part of this tool. A source-limited TCP and UDP forward on another disposable NAT guest worked from outside the host, and delete removed the rules and hook files. Restarting libvirtd once left QEMU process IDs and the management address unchanged, and SSH to the guest still worked. An ACPI shutdown removed the live rule. Starting the guest put it back, and an outside TCP connection through that rule reached the guest. Changing the DHCP reservation while forwarding was enabled was refused. Stopping and starting that NAT network left the forward jumps first. |
+| Companion tools and drift | Passed, with seed ISO contents left `UNKNOWN`. Debian 12 ifupdown and NetworkManager each accepted one static IPv4 change on an isolated bridge. A later guest kept the other address family when one family changed, including after an ACPI shutdown and start. Static and DHCP transitions passed, and native reinstall kept the updated address. An immutable netplan file made the guest apply fail without changing the running address, provisioning, or canonical seed. A failed live seed insert restored the original CD-ROM and left the canonical seed unchanged while the guest and provisioning already had the new address. A non-default static route stayed in netplan and in the guest routing table when the managed IPv4 address changed. An immutable provisioning file made the save fail after the guest address had changed; retrying the same command then saved the new provisioning and updated the seed. An external snapshot made `kvm-vm-ip set` stop before changing the address, because the overlay was the active disk. A DNS server bound only to the isolated bridge answered one name for the guest before and after an address change. Router advertisements on that bridge gave the guest a global address, and that address plus link-local survived an IPv4 change. A DHCP reservation on a separate libvirt NAT network was pinned, moved, kept across a stop and start of that network, and removed. IPv6 reservations are not part of this tool. A source-limited TCP and UDP forward on another disposable NAT guest worked from outside the host, and delete removed the rules and hook files. Restarting libvirtd once left QEMU process IDs and the management address unchanged, and SSH to the guest still worked. An ACPI shutdown removed the live rule. Starting the guest put it back, and an outside TCP connection through that rule reached the guest. Changing the DHCP reservation while forwarding was enabled was refused. Stopping and starting that NAT network left the forward jumps first. Local static IP checks refused host-owned addresses, a shut-off native guest, a running native guest with its guest agent stopped, a legacy definition, and a NAT reservation. The same address on another bridge passed dry-run. Changing the domain bridge in libvirt followed the new bridge. Unreadable native provisioning failed closed. `--allow-ip-conflict` requires `--no-start`. The check does not probe the LAN. Macvtap parent changes were not part of this run. |
 | Snapshot | Passed on libvirt 11.3.0 and QEMU 7.2.22. Native single-disk create, rollback, and delete. Two disks are refused. Legacy state v1 create, rollback, delete, and an offline snapshot also passed. A live delete after that offline snapshot was refused and left the recovery point unchanged; shutdown and delete then kept the new guest file. Migration prepare was blocked while the snapshot existed. |
 | Backup and native restore | Passed with virtnbdbackup 2.55. Full and incremental checks both passed. The incremental stream was applied, and the earlier full point was reconstructed on its own; `qemu-img check` found no errors. The same sealed point was then restored on a second libvirt inside a nested KVM host. It came up shut off, with autostart disabled, and kept the original UUID, MAC, and instance id. After boot on that host's own NAT, SSH and the guest agent worked. The backup's marker file was present. Files written on the source after that backup were absent. The source guest was not modified, and the nested host was deleted afterward. |
 | Legacy restore compatibility | Passed on a clean nested host with the gate off, then migrated to native on that host. The acceptance script still refuses a destination that already has native provisioning or state. Libvirt 9 rejected an itco watchdog added by libvirt 11; the script defined the domain without that watchdog and warned. Disk and cloud directories were mode 0755. After an ACPI shutdown, prepare and activate published state v2 and kept the legacy backup. UUID and MAC stayed the same, and guest identity matched after the next boot. Both test guests were then deleted. |

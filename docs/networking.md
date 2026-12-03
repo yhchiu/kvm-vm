@@ -280,6 +280,18 @@ conflicts before proceeding (`validate` remains offline and checks only format,
   `--allow-ip-conflict`). Conflicts are logged as warnings and the new VM stays
   shut off; `--allow-ip-conflict` is refused if the VM would start immediately.
 
+Phase 9 checked this on an isolated bridge and one disposable NAT network.
+Host-owned addresses, a shut-off native guest, a running native guest, a
+legacy definition, and a NAT reservation were refused before any domain
+was created. The same static address on a different bridge passed
+dry-run. After the shut-off domain's bridge was changed in libvirt, the
+check followed the new bridge. Unreadable native provisioning failed
+closed instead of falling back to an effective YAML. Stopping the guest
+agent did not hide a static provisioning claim, and the refusal returned
+within one second. `--allow-ip-conflict` without `--no-start` was refused.
+The check still does not probe the rest of the LAN. Macvtap parent
+changes were not part of that run.
+
 ## Find a VM's address
 
 ```bash
