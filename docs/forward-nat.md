@@ -328,3 +328,13 @@ For manual verification on a disposable KVM host (with
    `network.d` hook restores `FORWARD` order), and `sudo kvm-vm-forward status`.
 6. Clean up with `sudo kvm-vm-forward delete <vm> --yes` and verify all
    managed chains and hooks are removed.
+
+Phase 9 used a disposable guest on its own NAT network, not the host's
+default network. A listen address inside that subnet was refused. Host
+port 22 and two overlapping rules were refused, and a dry-run wrote
+nothing. One TCP rule and one UDP rule, limited to one operator source,
+were applied on the host address outside the subnet. An outside machine
+completed a TCP handshake to the guest and received a UDP reply. Delete
+removed the config, both hook scripts, and the live rules. libvirt was
+not restarted, so this run did not show the hook firing when the guest
+stopped and started; the already-applied rule stayed until delete.
