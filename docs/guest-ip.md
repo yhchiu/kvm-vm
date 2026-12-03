@@ -153,8 +153,17 @@ could identify the primary NIC. Dry-run named netplan and changed
 nothing. Without `--yes`, and without a terminal, the command was
 cancelled. Moving the only netplan file aside made the guest report an
 unsupported network configuration; the file was put back. `check` then
-matched the original address. An active disk job and an interrupted IP
-change were not part of this run.
+matched the original address. An active block copy made `set` stop
+before it printed a guest backend and reported that a disk job was still
+running. Aborting the copy left the original disk in place. SIGINT
+during seed staging exited 130 before the guest write; the canonical
+files stayed unchanged and the temporary directory was removed. SIGINT
+after the staged seed image existed also exited 130. The tool said the
+operation may have been partially applied and kept the staging
+directory. Provisioning and the canonical seed stayed on the old
+address, while the guest apply continued and the guest then used the
+new address. The lifecycle lock was released in both cases. This update
+is not atomic.
 Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
