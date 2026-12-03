@@ -142,6 +142,19 @@ guest with no static IPv6 policy one global address. After an IPv4
 change, that address, link-local, and the advertised default route were
 still present. The global address was briefly tentative, so the
 verified-address line listed only the new IPv4 address.
+A disposable guest with one libvirt backup checkpoint made `set` exit
+before it printed a guest backend. The provisioning file, seed hashes,
+instance ID, and running address stayed unchanged, and no seed staging
+directory was left. The checkpoint was deleted while the guest was
+still running. An IPv6 literal supplied as IPv4, an address without a
+prefix, and the bridge's own address were refused. A persistent MAC
+that no longer matched the native binding stopped the tool before it
+could identify the primary NIC. Dry-run named netplan and changed
+nothing. Without `--yes`, and without a terminal, the command was
+cancelled. Moving the only netplan file aside made the guest report an
+unsupported network configuration; the file was put back. `check` then
+matched the original address. An active disk job and an interrupted IP
+change were not part of this run.
 Macvtap was checked only as a shut-off config-only update. See
 [Guest IP acceptance](../tests/GUEST_IP_ACCEPTANCE.md).
 
