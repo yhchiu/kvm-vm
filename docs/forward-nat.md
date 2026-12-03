@@ -335,6 +335,8 @@ port 22 and two overlapping rules were refused, and a dry-run wrote
 nothing. One TCP rule and one UDP rule, limited to one operator source,
 were applied on the host address outside the subnet. An outside machine
 completed a TCP handshake to the guest and received a UDP reply. Delete
-removed the config, both hook scripts, and the live rules. libvirt was
-not restarted, so this run did not show the hook firing when the guest
-stopped and started; the already-applied rule stayed until delete.
+removed the config, both hook scripts, and the live rules. A later run
+restarted libvirtd once. QEMU process IDs did not change. The live rule
+remained. Destroying the guest removed it, and starting the guest put
+it back. The guest did not answer ARP after that start, so the restored
+rule was not shown carrying traffic.

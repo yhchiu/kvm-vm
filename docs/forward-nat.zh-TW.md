@@ -249,4 +249,4 @@ python3 -m pytest tests/test_forward_tool.py -v
 5. 從 LAN 上**另一台機器**連線 `<host-ip>:8080` 驗證可達與真實來源 IP 保留，並測試 `allow`/`deny`、`disable`/`enable`、`virsh reboot <vm>`、`virsh net-destroy && virsh net-start`（驗證 `network.d` hook 保持順位）以及 `sudo kvm-vm-forward status`。
 6. 測試完畢執行 `sudo kvm-vm-forward delete <vm> --yes` 確認鏈與 hook 完整清除。
 
-Phase 9 在獨立的 NAT 網路（不是宿主機的 default 網路）上檢查過一次性 Guest。NAT 子網路內的 listen 位址會被拒絕。宿主機已在聽的 22 埠，以及兩條重疊規則，也會被拒絕。dry-run 不會寫檔。一條 TCP 與一條 UDP 規則限定單一操作者來源，套用在 NAT 子網路外的宿主機位址上。外部機器完成 TCP 交握，也收到 UDP 回覆。`delete` 移除設定、兩支 hook 與即時規則。這次沒有重啟 libvirt，所以沒有觀察到 guest 停止再啟動時 hook 自行拆除再裝回；已套用的規則一直留到 `delete`。
+Phase 9 在獨立的 NAT 網路（不是宿主機的 default 網路）上檢查過一次性 Guest。NAT 子網路內的 listen 位址會被拒絕。宿主機已在聽的 22 埠，以及兩條重疊規則，也會被拒絕。dry-run 不會寫檔。一條 TCP 與一條 UDP 規則限定單一操作者來源，套用在 NAT 子網路外的宿主機位址上。外部機器完成 TCP 交握，也收到 UDP 回覆。`delete` 移除設定、兩支 hook 與即時規則。後來有重啟一次 libvirtd。QEMU 行程編號沒有變，即時規則還在。關掉 guest 後規則被拆掉，再開機後規則回來。guest 在那次開機後沒有回應 ARP，所以沒有觀察到恢復後的規則真的轉送流量。
