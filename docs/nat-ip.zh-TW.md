@@ -97,6 +97,8 @@ sudo kvm-vm-nat-ip check web01
 3. **變更為不同 IP 時不會立即切換 Guest 連線**：雖然 `dnsmasq` 已即時生效，但執行中的 Guest 仍持有舊租約，需於 Guest 內 renew DHCP 或自行重開機（使用 `--from-lease` 原地鎖定則無此問題）。
 4. **不會自動刪除孤兒保留**：`kvm-vm delete` 不會動 libvirt 網路 XML；刪除 VM 後可用 `kvm-vm-nat-ip list`／`check` 查出 `orphan` 並以 `unpin <vm> --yes` 清理。
 5. **與 Guest 端靜態設定並存時以 Guest 為準**：若 Guest 內本來就設定了 `ipv4.method: static`（不發 DHCP 請求），libvirt DHCP 保留不會覆蓋 Guest 的靜態設定。
+6. **停止 libvirt 網路會拆掉執行中 Guest 的 bridge 連接埠。** `pin` 以 `--live` 與 `--config` 寫入保留，所以該網路再次啟動後，XML 裡的 host 項目仍在。此工具不會重啟網路，也不會重啟 Guest。要再次取得保留位址，請自行啟動 Guest。
+7. **`unpin` 不會把舊位址移出動態地址池。** 保留位址常常落在 DHCP range 內。host 項目刪除後，之後的 DHCP 請求仍可能拿到同一個位址。
 
 ## 測試
 
@@ -112,3 +114,5 @@ python3 -m pytest tests/test_nat_ip_tool.py -v
 2. 執行 `sudo kvm-vm-nat-ip list` 確認顯示 `dynamic` 與即時租約。
 3. 執行 `sudo kvm-vm-nat-ip pin <vm> --from-lease`，驗證 SSH 不斷線、`virsh net-dumpxml default` 已寫入 `<host>`、`kvm-vm-forward check <vm>` 通過。
 4. 測試 `sudo kvm-vm-nat-ip unpin <vm> --yes` 切回動態 DHCP（以及有啟用 `kvm-vm-forward` 規則時會被安全擋下）。
+
+Phase 9 在獨立的 NAT 網路（不是宿主機的 default 網路）上檢查過一次性 DHCP Guest。閘道與子網路外的位址會被拒絕。dry-run 不會改 XML。鎖定目前租約會保持 SSH。把保留改到另一個位址時，Guest 要 renew DHCP 之後才會改用新位址。該網路停止再啟動後，保留仍在。`unpin` 會刪除 host 項目。此工具仍不管理 IPv6 保留。

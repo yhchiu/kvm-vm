@@ -139,6 +139,14 @@ sudo kvm-vm-nat-ip check web01
 5. **Guest-side static configuration takes precedence**: if the guest OS itself
    is configured with `ipv4.method: static` and never requests DHCP, a libvirt
    DHCP reservation has no effect.
+6. **Stopping the libvirt network drops a running guest's bridge port.**
+   `pin` stores the reservation with `--live` and `--config`, so the host
+   entry is still in the network XML after that network is started again.
+   The tool does not restart the network or the guest. Start the guest again
+   to receive the reserved address.
+7. **Unpin does not keep the old address out of the dynamic pool.** The
+   reserved address is often inside the DHCP range. After the host entry is
+   gone, a later DHCP request may receive that same address.
 
 ## Testing
 
@@ -159,3 +167,10 @@ For manual verification on a test KVM host:
    `kvm-vm-forward check <vm>` passes.
 4. Test `sudo kvm-vm-nat-ip unpin <vm> --yes` (and verify that an enabled
    `kvm-vm-forward` config blocks accidental unpinning).
+
+Phase 9 checked a disposable DHCP guest on a separate NAT network, not the
+host's default network. The gateway and an address outside the subnet were
+refused. A dry-run did not change the XML. Pinning the current lease kept
+SSH. Moving the reservation did not renumber the guest until it renewed
+DHCP. The reservation survived a stop and start of that network. Unpin
+removed the host entry. The tool still does not manage IPv6 reservations.
