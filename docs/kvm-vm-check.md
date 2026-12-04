@@ -129,6 +129,11 @@ JSON output uses `schema_version: 1`; progress is sent to stderr. Inspect `summa
 
 ## Configuration drift (`--drift`)
 
+Pending IP operations are reported as `ip.operation_pending` / `MISMATCH` for
+both legacy and native VMs, including unreadable journals. The audit does not
+parse or disclose journal contents. Use [IP recovery](guest-ip.md#failure-handling)
+to resolve the operation; the audit never recovers or clears it.
+
 Use the separate, read-only mode for routine maintenance after `virsh`, guest tools, or `kvm-vm-ip` changes. The normal host/TRIM audit and its output/exit semantics are unchanged.
 
 ```sh

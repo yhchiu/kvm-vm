@@ -73,29 +73,88 @@ an IP family, multi-address management or changing RA policy explicitly.
   with configured addresses; `MATCH` is address presence, not proof of full
   configuration consistency. `UNKNOWN` means unavailable observation;
   `DHCP` and `UNMANAGED` do not assert lease or disabled-stack status. `check`
-  returns 1 for mismatch, 2 for unknown static address, otherwise 0.
+  returns 1 for mismatch or pending operation, 2 for unknown static address, otherwise 0.
 
 ## Failure handling
 
-The existing lifecycle lock covers mutation and dry-run. External virsh/guest
-changes do not honor this lock; avoid concurrent maintenance. There is no
-cross-system transaction. Guest file backups or NM property snapshots are
-stored in `/var/backups/kvm-vm-ip/` in the guest. Normal apply/verify failure
-attempts to restore the original guest settings. RPC timeouts, abrupt process
-termination or rollback failures can leave partial changes. Inspect the console,
-backup, saved YAML, `virsh dumpxml` and live CD-ROM before retrying. A failed
-seed exchange attempts to restore the old file and reinsert it; the reported
-`.ip-seed-*` staging directory is retained on failure. If media is detached,
-restore the original canonical seed if necessary, then use
-`virsh change-media VM TARGET --insert /absolute/path/to/seed.img --live` only
-after inspecting its source and the saved staging files. Do not delete staging
-files or a stale lifecycle lock until the VM and disk state are verified.
-Use the same desired values to retry, or `--config-only` after verifying guest
-settings. No background services, database or automatic drift reconciliation.
+The lifecycle lock covers mutation and dry-run. External virsh, external backup
+programs and guest changes do not honor this lock; avoid concurrent maintenance.
+Guest, policy and media do not form an atomic distributed transaction.
+
+Before a write, the tool creates a durable private journal at
+`$KVM_VM_STATE_DIR/.ip-operations/NAME.json` (default state directory:
+`/var/lib/kvm-vm/state`). It binds the operation to a Domain UUID, ownership
+fingerprint, old/requested IP policy, seed input hashes and unique guest
+operation tokens. The journal is not a new configuration authority. It contains
+IP addresses and management identifiers; keep it private. Pending operations
+block **all lifecycle and IP/NAT IP/Forward CLI writes sharing that state directory**,
+including new allocations, until recovery. Read-only drift inspection remains
+available; `check` returns 1 for a pending operation. A failed dry-run creates
+no journal.
+
+```sh
+sudo kvm-vm-check --drift web01
+sudo kvm-vm-ip recover web01          # inspect the pending record (exit 1)
+sudo kvm-vm-ip recover web01 --resume --yes
+# Or, if you choose the previous saved IP policy instead:
+sudo kvm-vm-ip recover web01 --rollback --yes
+```
+
+Choose one recovery direction after inspecting the guest via console, current
+policy, XML and any seed staging files. Resume reapplies the requested policy;
+rollback reapplies the **previous saved policy**, not an exact rollback of
+arbitrary pre-existing guest settings or the previous ISO bytes. Only the
+originally requested families are changed in the guest. Config-only and
+no-seed-update retain their original meaning during recovery. Automatic guest
+rollback to an old `disabled` family is unsupported; choose resume or manual
+recovery. DNS reachability and exact DHCP lease provenance are not certified.
+
+For guest writes, recovery requires the guest to be running and QGA available.
+The recovery request takes the same guest maintenance flock as the original
+RPC and durably fences its token before issuing a fresh one. If the guest
+command is still running, wait for it to finish (bounded by the existing guest
+timeout) and retry recovery. Never delete guest operation markers or backups
+under `/var/backups/kvm-vm-ip/` during recovery. These private markers stop a
+late/repeated original RPC from applying after the fence; they do not stop
+external guest commands. A failed apply may already have attempted backend
+rollback. If the backend cannot safely plan the next update (for example a
+disconnected ifupdown or inactive NM profile), repair it via console first.
+
+The tool rechecks UUID, ownership, non-IP policy, NIC, conflicts and seed inputs;
+unexpected changes fail closed. It regenerates the selected seed from unchanged
+`user-data` and `meta-data`, tolerating an empty live CD-ROM only at the verified
+managed target. It verifies the requested address/default route through the
+backend, saved policy, generated network-config and XML attachment. The actual
+mounted ISO contents and external reachability remain outside this guarantee.
+Only then are recorded attempt staging directories and the journal removed.
+Do not blindly reuse an interrupted stage or delete its backup files. Retained
+stages from older tool versions are not automatically adopted or removed.
+
+**SIGTERM, SIGKILL or host crash:** a directory-based `.lifecycle-lock` may
+remain. Inspect its `owner` record, confirm the original host process is no
+longer running (a PID alone can be reused), and confirm there is no active
+host-side maintenance command. After inspecting the VM/storage and retaining
+all recovery artifacts, remove only that stale lock's `owner` file and empty
+lock directory, then use `recover`. Do not remove a live lock or the pending
+journal to bypass safety checks. Read-only drift can be used before lock removal.
+For host-side recovery of a detached media file or corrupted journal, use the
+console, verified UUID, original guest backups and recorded files to reconcile
+all three layers manually. Do not blindly apply the saved phase. If automatic
+recovery cannot run, an administrator must explicitly verify consistency and
+ownership (or permanently retire the affected VM), archive the journal and
+related staging privately, then clear the active journal under the lifecycle
+lock; there is deliberately no force-clear CLI.
+
+No new daemon, database, automatic reboot or automatic reconciliation is added.
+External virsh, the host bridge helper, guest configuration tools and backup programs must be coordinated manually. In particular,
+never take a disk/management backup during a pending IP operation. See the
+[Phase 9.4 acceptance checklist](../tests/V3_PHASE_9_4_VALIDATION.md).
 
 ## Validation status
 
-Development implementation; offline tests are in `tests/test_guest_ip_tool.py`.
+Development implementation; offline tests are in `tests/test_guest_ip_tool.py`
+and `tests/test_guest_ip_recovery.py`. The following is historical Phase 9
+evidence from before the journal/fence changes, not verification of Phase 9.4.
 Phase 9 verified Debian 12 netplan on an isolated bridge for static IPv4, added
 IPv6 without dropping IPv4 or link-local, and kept the instance ID across a
 reboot. The same host later used another disposable Debian 12 guest on an

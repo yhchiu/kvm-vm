@@ -129,6 +129,10 @@ JSON 報告使用 `schema_version: 1`，進度訊息輸出至 stderr。可使用
 
 ## 設定漂移檢查（`--drift`）
 
+Legacy 與 Native VM 的未完成 IP 操作會回報 `ip.operation_pending`／`MISMATCH`；
+即使 Journal 損壞也會回報，不解析或揭露 Journal 內容。請依 [IP 復原說明](guest-ip.zh-TW.md#失敗復原)
+處理，Drift 不自動復原或清除操作。
+
 日常透過 `virsh`、Guest 原生工具或 `kvm-vm-ip` 變更設定後，可使用獨立的唯讀模式檢查。原本 Host／TRIM 巡檢的輸出及退出碼維持不變。
 
 ```sh
