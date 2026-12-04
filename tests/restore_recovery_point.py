@@ -13,6 +13,7 @@ Supported sets: either a full-only set written by tests/prepare_full_backup.py
 """
 
 import argparse
+from contextlib import contextmanager
 import ipaddress
 import json
 import os
@@ -301,6 +302,23 @@ def check_destination_conflicts(name, management, definition_dir, *, allow_ip_co
     return []
 
 
+@contextmanager
+def legacy_restore_lock(state_dir):
+    """Serialize the standalone v1 restore writer with core and companion CLIs."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock = state_dir / ".lifecycle-lock"
+    try:
+        lock.mkdir()
+    except FileExistsError as exc:
+        raise RuntimeError(f"Lifecycle lock already exists: {lock}") from exc
+    try:
+        (lock / "owner").write_text(f"pid={os.getpid()} command=legacy-restore\n")
+        yield
+    finally:
+        (lock / "owner").unlink(missing_ok=True)
+        lock.rmdir()
+
+
 def require_legacy_only_destination(state_dir, provisioning_dir):
     """The legacy acceptance writer does not implement mixed native inventory."""
     operations = state_dir / ".ip-operations"
@@ -394,9 +412,16 @@ def main():
         raise RuntimeError("Legacy recovery set: restore as v1 and migrate separately")
     if config_path is not None:
         config = load_point_config(config_path)
-    if virsh("domstate", name, check=False).strip() or Path("/var/lib/kvm-vm/state/%s.json" % name).exists():
-        raise RuntimeError("Name conflict on destination: " + name)
     paths = managed_restore_paths(name)
+    with legacy_restore_lock(paths["state"].parent):
+        return restore_legacy(args, paths, management, expected_file, config, until)
+
+
+def restore_legacy(args, paths, management, expected_file, config, until):
+    name, recovery = args.name, args.set
+    backup = recovery / "backup"
+    if virsh("domstate", name, check=False).strip() or paths["state"].exists():
+        raise RuntimeError("Name conflict on destination: " + name)
     disk, cloud_dir = paths["disk"], paths["cloud"]
     disk_dir, definition_dir, state_dir = disk.parent, paths["definition"].parent, paths["state"].parent
     require_legacy_only_destination(state_dir, Path(os.environ.get("KVM_VM_PROVISIONING_DIR", "/etc/kvm-vm/provisioning")))

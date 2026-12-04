@@ -59,12 +59,14 @@ def test_restore_main_checks_the_chain_through_cli(tmp_path, monkeypatch, point,
             # Execute the actual parser and command in a separate process.
             script = Path(__file__).resolve().parents[1] / "kvm-vm"
             return original([sys.executable, str(script), *command[1:]], **kwargs)
+        assert (isolated_state / ".lifecycle-lock" / "owner").is_file()
         assert command[0] == "virtnbdrestore"
         raise RestoreReached
 
     monkeypatch.setattr(subprocess, "run", external)
     with pytest.raises(RestoreReached if accepted else subprocess.CalledProcessError):
         restore.main()
+    assert not (isolated_state / ".lifecycle-lock").exists()
     check = [c for c in calls if c[0] == "kvm-vm"]
     assert check == [["kvm-vm", "backup", "check", str(backup)] +
                      ([] if point is None else ["--until", f"virtnbdbackup.{point}"])]
@@ -267,3 +269,12 @@ def test_define_drops_only_a_watchdog_the_destination_rejects(tmp_path, monkeypa
     with pytest.raises(subprocess.CalledProcessError):
         restore.define_restored_domain(path)
     assert "watchdog" in path.read_text()
+
+def test_restore_leaves_another_writers_lock_intact(tmp_path):
+    lock = tmp_path / ".lifecycle-lock"
+    lock.mkdir()
+    (lock / "owner").write_text("existing writer")
+    with pytest.raises(RuntimeError, match="Lifecycle lock already exists"):
+        with restore.legacy_restore_lock(tmp_path):
+            pytest.fail("concurrent writer acquired the lock")
+    assert (lock / "owner").read_text() == "existing writer"
