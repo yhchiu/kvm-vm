@@ -519,6 +519,8 @@ def recover_ip_operation(args):
         print('Previous saved IP policy:', json.dumps(record['old']))
         print('Requested IP policy:', json.dumps(record['new']))
         return 1
+    if core.pending_ip_operations() != [name]:
+        raise Error('Multiple or invalid pending IP records; reconcile all claims manually before recovery')
     path, cfg = target(name)
     status = core.domain_state(name)
     if status not in ('running', 'shut off'):
@@ -778,7 +780,12 @@ def backup_directory():
     folder = Path('/var/backups/kvm-vm-ip')
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(not folder.is_symlink() and folder.stat().st_uid == 0 and not folder.stat().st_mode & 0o077, 'Unsafe backup directory')
-    directory = Path(tempfile.mkdtemp(prefix='network-', dir=folder))
+    token = request.get('token')
+    if token:
+        directory = folder / ('network-' + str(uuid.UUID(token)))
+        directory.mkdir(mode=0o700)
+    else:
+        directory = Path(tempfile.mkdtemp(prefix='network-', dir=folder))
     sync_path(folder.parent); sync_path(folder)
     return directory
 

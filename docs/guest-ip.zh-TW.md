@@ -78,14 +78,16 @@ sudo kvm-vm-ip recover web01 --rollback --yes
 Guest 寫入復原需要 VM 運行及 QGA 可用。復原透過原本的 Guest Maintenance flock
 確認舊操作未執行，並持久化舊 Token 的 Fence Marker，使延遲抵達的舊 QGA 寫入被拒絕。
 若 Guest Lock 忙碌，等候原操作結束後再執行復原。不得在未完成復原時刪除 Guest
-`/var/backups/kvm-vm-ip/` 內的備份或 Token Marker。若 Guest 網路後端已無法安全預檢，
+`/var/backups/kvm-vm-ip/` 內的備份或 Token Marker。每次嘗試對應 `operation-TOKEN`
+及 `network-TOKEN`，即使 QGA 回覆遺失仍可定位備份。若 Guest 網路後端已無法安全預檢，
 先從 Console 修復後端（例如 ifupdown 網卡未啟用或 NM profile 已不在作用中）。
 
 復原會重新驗證 UUID、所有權、非 IP 設定、NIC、IP Conflict 及 Cloud-init 輸入，
 再建立所選 Policy 的 Seed。在已驗證的受管 CD-ROM target 上允許處理空媒體；
 確認位址／預設路由、保存的 Policy、network-config 與 XML 掛載後才清除 Journal
 及本次已記錄的 `.ip-seed-*` 暫存目錄。不代表已驗證掛載 ISO 內部內容、DNS 或外部可達性。
-先前版本留下的暫存不會自動採用或刪除。
+先前版本留下的暫存不會自動採用或刪除。從未有 Journal 的版本升級前，須先確認
+舊 Guest IP 操作已結束，並人工對照修復既有的部分成功設定。
 
 **SIGTERM、SIGKILL 或 Host Crash：** 可能保留 `.lifecycle-lock`。先查 `owner` 紀錄，
 確認原 Host 程序已結束（PID 可能重複使用）、沒有相關維護命令在執行，並保留復原資料。

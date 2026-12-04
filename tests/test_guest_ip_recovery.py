@@ -300,6 +300,7 @@ def test_guest_token_fence_rejects_delayed_apply(tmp_path, monkeypatch):
         ns['claim_token']()
     ns['request']['token'] = str(uuid.uuid4())
     ns['claim_token']()  # new attempt is allowed once
+    assert ns['backup_directory']().name == 'network-' + ns['request']['token']
     with pytest.raises(RuntimeError, match='already claimed or fenced'):
         ns['claim_token']()
 
@@ -367,3 +368,14 @@ def test_no_seed_update_recovery(lab):
     assert recover('--resume', '--yes') == 0
     assert lab.seed.read_text() == 'original image'
     assert_converged(lab, '192.0.2.20/24', seed=False)
+
+
+def test_multiple_pending_records_are_not_blindly_recovered(lab):
+    lab.fail = 'interrupt'
+    with pytest.raises(KeyboardInterrupt):
+        set_ip()
+    (m.journal_path('web01').parent / 'other.json').write_text('{}')
+    lab.fail = None
+    with pytest.raises(m.Error, match='Multiple or invalid pending IP records'):
+        recover('--resume', '--yes')
+    assert pending()['phase'] == 'GUEST_APPLYING'

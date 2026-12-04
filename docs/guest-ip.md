@@ -114,7 +114,9 @@ The recovery request takes the same guest maintenance flock as the original
 RPC and durably fences its token before issuing a fresh one. If the guest
 command is still running, wait for it to finish (bounded by the existing guest
 timeout) and retry recovery. Never delete guest operation markers or backups
-under `/var/backups/kvm-vm-ip/` during recovery. These private markers stop a
+under `/var/backups/kvm-vm-ip/` during recovery. An attempt uses
+`operation-TOKEN` and `network-TOKEN` there, so the guest backup is
+identifiable even if its QGA response was lost. These private markers stop a
 late/repeated original RPC from applying after the fence; they do not stop
 external guest commands. A failed apply may already have attempted backend
 rollback. If the backend cannot safely plan the next update (for example a
@@ -129,6 +131,8 @@ mounted ISO contents and external reachability remain outside this guarantee.
 Only then are recorded attempt staging directories and the journal removed.
 Do not blindly reuse an interrupted stage or delete its backup files. Retained
 stages from older tool versions are not automatically adopted or removed.
+Before upgrading from the pre-journal tool, ensure no old guest IP command is
+still active and manually reconcile any pre-existing partial IP updates.
 
 **SIGTERM, SIGKILL or host crash:** a directory-based `.lifecycle-lock` may
 remain. Inspect its `owner` record, confirm the original host process is no
