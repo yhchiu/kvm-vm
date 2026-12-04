@@ -29,8 +29,11 @@ def main():
     ip = importlib.util.module_from_spec(spec)
     loader.exec_module(ip)
 
+    injected = False
     def interrupt(boundary):
-        if boundary == args.boundary:
+        nonlocal injected
+        if boundary == args.boundary and not injected:
+            injected = True
             print('Injection:', boundary, args.signal, 'host pid', os.getpid(), flush=True)
             os.kill(os.getpid(), getattr(signal, args.signal))
 
