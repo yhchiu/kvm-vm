@@ -350,6 +350,10 @@ def non_ip_fingerprint(cfg):
 
 def identity(name, cfg, running):
     roots = [xml(name, True)] + ([xml(name)] if running else [])
+    state = core.load_state(name)
+    disk = core.VM_DIR / (name + '.qcow2')
+    if not isinstance(state, dict) or state.get('disk') != str(disk):
+        raise Error('Cannot bind IP operation to the managed system disk')
     try:
         identity = str(uuid.UUID(roots[0].findtext('uuid')))
     except (ValueError, TypeError, AttributeError) as exc:
@@ -358,6 +362,7 @@ def identity(name, cfg, running):
         if root.findtext('uuid') != identity or (cfg['vm'].get('uuid') and cfg['vm']['uuid'] != identity):
             raise Error('Domain identity changed')
         validate_nic(root, cfg['network'])
+        core.verify_owned_attachment(name, root, disk, 'disk')
     return identity, roots
 
 

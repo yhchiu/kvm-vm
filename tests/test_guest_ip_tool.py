@@ -51,9 +51,13 @@ def test_dhcp():
     assert desired['network']['ipv6'] == cfg()['network']['ipv6']
 
 
-def domain(seed, attached=True):
+def domain(seed, attached=True, disk=None):
     source = f'<source file="{seed}"/>' if attached else ''
-    return ET.fromstring(f'<domain><uuid>12345678-1234-4234-8234-123456789abc</uuid><devices><interface type="bridge"><mac address="52:54:00:12:34:56"/><source bridge="br0"/></interface><disk device="cdrom">{source}<target dev="sda"/><readonly/></disk></devices></domain>')
+    root = ET.fromstring(f'<domain><uuid>12345678-1234-4234-8234-123456789abc</uuid><devices><interface type="bridge"><mac address="52:54:00:12:34:56"/><source bridge="br0"/></interface><disk device="cdrom">{source}<target dev="sda"/><readonly/></disk></devices></domain>')
+    if disk is not None:
+        element = ET.SubElement(root.find('devices'), 'disk', device='disk', type='file')
+        ET.SubElement(element, 'source', file=str(disk))
+    return root
 
 
 def test_index_only_ejected_media(tmp_path):
@@ -165,7 +169,11 @@ def test_config_only(tmp_path, monkeypatch):
     monkeypatch.setattr(c, 'STATE_DIR', tmp_path)
     monkeypatch.setattr(m, 'target', lambda name: (path, m.yaml.safe_load(path.read_text())))
     monkeypatch.setattr(c, 'domain_state', lambda name: 'shut off')
-    monkeypatch.setattr(m, 'xml', lambda *a: domain(tmp_path / 'seed.img'))
+    disk = tmp_path / 'web01.qcow2'
+    disk.touch()
+    monkeypatch.setattr(c, 'VM_DIR', tmp_path)
+    monkeypatch.setattr(c, 'load_state', lambda name: {'disk': str(disk)})
+    monkeypatch.setattr(m, 'xml', lambda *a: domain(tmp_path / 'seed.img', disk=disk))
     for name in ('check_recovery_metadata','check_disk_jobs','check_local_ip_conflicts'):
         monkeypatch.setattr(c, name, lambda *a: None)
     monkeypatch.setattr(m, 'agent', lambda *a, **kw: pytest.fail('guest contacted'))

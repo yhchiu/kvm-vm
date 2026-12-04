@@ -26,7 +26,10 @@ def lab(tmp_path, monkeypatch):
     (cloud / 'network-config').write_text(m.yaml.safe_dump(c.cloud_network_data(cfg())))
     (cloud / 'user-data').write_text('#cloud-config\n')
     (cloud / 'meta-data').write_text('instance-id: original\n')
-    state = {'managed_by': 'kvm-vm', 'name': 'web01', 'version': 1,
+    disk = tmp_path / 'web01.qcow2'
+    disk.touch()
+    monkeypatch.setattr(c, 'VM_DIR', tmp_path)
+    state = {'disk': str(disk), 'managed_by': 'kvm-vm', 'name': 'web01', 'version': 1,
              'definition': str(path), 'seed': str(seed), 'instance_id': 'original'}
     (tmp_path / 'web01.json').write_text(json.dumps(state))
     monkeypatch.setattr(c, 'STATE_DIR', tmp_path)
@@ -41,7 +44,7 @@ def lab(tmp_path, monkeypatch):
     data = SimpleNamespace(path=path, cloud=cloud, seed=seed, state=state, attached=True,
                            guest=copy.deepcopy(m.ip_policy(cfg())), events=[], claimed=set(), fail=None)
     def fake_xml(name, inactive=False):
-        return domain(seed, attached=inactive or data.attached)
+        return domain(seed, attached=inactive or data.attached, disk=disk)
     monkeypatch.setattr(m, 'xml', fake_xml)
     def fake_media(name, target, *opts):
         assert name == '12345678-1234-4234-8234-123456789abc'
@@ -204,6 +207,22 @@ def test_recovery_refuses_unrelated_edit_and_changed_uuid(lab, monkeypatch):
     with pytest.raises(m.Error):
         recover('--resume', '--yes')
     assert pending()['phase'] == 'GUEST_APPLYING'
+
+
+def test_live_system_disk_must_match_before_guest_dispatch(lab, monkeypatch):
+    original_xml = m.xml
+
+    def changed(name, inactive=False):
+        root = original_xml(name, inactive)
+        if not inactive:
+            root.find("./devices/disk[@device='disk']/source").set('file', str(lab.cloud / 'other.qcow2'))
+        return root
+
+    monkeypatch.setattr(m, 'xml', changed)
+    with pytest.raises(m.Error, match='verify owned disk'):
+        set_ip('--no-seed-update')
+    assert not lab.events
+    assert not m.journal_path('web01').exists()
 
 
 def test_changed_cloud_inputs_refused(lab):
