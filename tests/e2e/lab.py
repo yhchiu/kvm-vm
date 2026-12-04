@@ -61,6 +61,7 @@ GUEST_FILES = (
     'tools/monitoring/central/inventory/scrape.yml',
     'tools/monitoring/central/nginx-remote-write.example.conf',
     'tools/monitoring/central/nginx-managed-writers.example.conf',
+    'tools/monitoring/central/nginx-panel-query.example.conf',
     'tools/monitoring/central/writers.py',
     'tools/monitoring/central/registry.py',
     'tools/monitoring/diagnose-writer.py',
