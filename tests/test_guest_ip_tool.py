@@ -53,7 +53,7 @@ def test_dhcp():
 
 def domain(seed, attached=True):
     source = f'<source file="{seed}"/>' if attached else ''
-    return ET.fromstring(f'<domain><devices><interface type="bridge"><mac address="52:54:00:12:34:56"/><source bridge="br0"/></interface><disk device="cdrom">{source}<target dev="sda"/><readonly/></disk></devices></domain>')
+    return ET.fromstring(f'<domain><uuid>12345678-1234-4234-8234-123456789abc</uuid><devices><interface type="bridge"><mac address="52:54:00:12:34:56"/><source bridge="br0"/></interface><disk device="cdrom">{source}<target dev="sda"/><readonly/></disk></devices></domain>')
 
 
 @pytest.mark.parametrize('fail', [False, True])
@@ -151,7 +151,7 @@ def test_nm(monkeypatch):
 def test_config_only(tmp_path, monkeypatch):
     path = tmp_path / 'definition.yaml'; path.write_text(m.yaml.safe_dump(cfg()))
     monkeypatch.setattr(c, 'STATE_DIR', tmp_path)
-    monkeypatch.setattr(m, 'target', lambda name: (path, cfg()))
+    monkeypatch.setattr(m, 'target', lambda name: (path, m.yaml.safe_load(path.read_text())))
     monkeypatch.setattr(c, 'domain_state', lambda name: 'shut off')
     monkeypatch.setattr(m, 'xml', lambda *a: domain(tmp_path / 'seed.img'))
     for name in ('check_recovery_metadata','check_disk_jobs','check_local_ip_conflicts'):

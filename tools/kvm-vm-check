@@ -1105,13 +1105,17 @@ def drift_main(args, ap):
     virsh = ['virsh', '-c', args.uri]
     report = dict(schema_version=2, version=VERSION, mode='drift', vms=[], errors=[])
     try:
+        operations = state_dir / '.ip-operations'
+        if operations.is_symlink() or (operations.exists() and not operations.is_dir()):
+            raise ValueError('Invalid IP operation directory')
+        pending_names = {p.stem for p in operations.glob('*.json') if NAME_RE.fullmatch(p.stem)}
         domains = set(run(virsh + ['list', '--all', '--name']).splitlines()) - {''}
         if args.vms:
             names = set()
             for selector in args.vms:
                 if selector.startswith('-'):
                     raise ValueError('Invalid domain selector')
-                if selector in domains or (NAME_RE.fullmatch(selector) and (state_dir / (selector + '.json')).exists()):
+                if selector in domains or selector in pending_names or (NAME_RE.fullmatch(selector) and (state_dir / (selector + '.json')).exists()):
                     names.add(selector)
                 else:
                     names.add(run(virsh + ['domname', selector]).strip())
@@ -1120,22 +1124,31 @@ def drift_main(args, ap):
                 records = {p.stem for p in state_dir.iterdir() if p.suffix == '.json' and NAME_RE.fullmatch(p.stem)}
             except FileNotFoundError:
                 records = set()
-            names = domains | records
+            names = domains | records | pending_names
         for name in sorted(names):
+            pending_rows = []
             try:
                 if not NAME_RE.fullmatch(name):
                     report['vms'].append(dict(name=name, managed=False, drift=[], note='Unsupported managed name'))
                     continue
+                pending = operations / (name + '.json')
+                if name in pending_names or pending.exists() or pending.is_symlink():
+                    # No journal parsing or disclosure of saved IPs is needed.
+                    drift_row(pending_rows, 'ip.operation_pending', 'management', False, True,
+                              note='Resolve with kvm-vm-ip recover NAME; no reconciliation performed')
                 state, cfg = drift_definition(name, state_dir, yaml, provisioning_dir)
                 if state is None:
-                    report['vms'].append(dict(name=name, managed=False, drift=[], note='No kvm-vm ownership record'))
+                    report['vms'].append(dict(name=name, managed=bool(pending_rows), drift=[], note='No kvm-vm ownership record'))
                 elif name not in domains:
                     rows = []
                     drift_row(rows, 'domain.exists', 'persistent', True, False)
                     report['vms'].append(dict(name=name, managed=True, record_version=state['version'], drift=rows))
                 else:
                     report['vms'].append({**drift_domain(virsh, name, state, cfg, args.no_guest), 'record_version': state['version']})
+                report['vms'][-1]['drift'][:0] = pending_rows
             except ERRORS + (KeyError, TypeError, AttributeError, yaml.YAMLError):
+                if pending_rows:
+                    report['vms'].append(dict(name=name, managed=True, drift=pending_rows))
                 # Do not print YAML parser errors: they can contain credentials.
                 report['errors'].append(f'{name}: unable to read or compare managed configuration; check state, YAML and libvirt access')
     except ERRORS + (KeyError, TypeError):

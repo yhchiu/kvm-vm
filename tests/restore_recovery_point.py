@@ -303,6 +303,10 @@ def check_destination_conflicts(name, management, definition_dir, *, allow_ip_co
 
 def require_legacy_only_destination(state_dir, provisioning_dir):
     """The legacy acceptance writer does not implement mixed native inventory."""
+    operations = state_dir / ".ip-operations"
+    if operations.is_symlink() or (operations.exists() and
+            (not operations.is_dir() or any(operations.glob("*.json")))):
+        raise RuntimeError("Pending IP operation; recover before legacy restore")
     if any(provisioning_dir.glob("*.yaml")):
         raise RuntimeError("Legacy restore requires a legacy-only destination; native provisioning exists")
     for path in state_dir.glob("*.json"):

@@ -108,6 +108,10 @@ def nat_ip_lock() -> Iterator[None]:
         raise NatIpError(f"Cannot acquire lifecycle lock {lock}: {exc}; inspect before removing it") from exc
     try:
         (lock / "owner").write_text(f"pid={os.getpid()} command=kvm-vm-nat-ip\n", encoding="utf-8")
+        operations = sdir / ".ip-operations"
+        if operations.is_symlink() or (operations.exists() and
+                (not operations.is_dir() or any(operations.glob("*.json")))):
+            raise NatIpError("Pending IP operation; resolve with kvm-vm-ip recover NAME before managed writes")
         yield
     finally:
         try:

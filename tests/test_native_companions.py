@@ -246,3 +246,36 @@ def test_native_drift_summary_version_and_strict(records, monkeypatch, capsys):
     report=json.loads(capsys.readouterr().out)
     assert report['schema_version']==2 and report['vms'][0]['record_version']==2
     assert report['summary']['MISMATCH']==0 and report['summary']['UNKNOWN']>0
+
+
+def test_native_ip_recovery_after_guest_or_policy_failure(records, monkeypatch):
+    state, policy, root, path, definition = records
+    devices = root.find('devices')
+    devices.remove(devices.findall('interface')[0])
+    monkeypatch.setattr(guest_ip, 'core', vm)
+    monkeypatch.setattr(vm, 'domain_exists', lambda name: True)
+    monkeypatch.setattr(vm, 'check_recovery_metadata', lambda name: None)
+    monkeypatch.setattr(vm, 'check_disk_jobs', lambda name: None)
+    monkeypatch.setattr(vm, 'check_local_ip_conflicts', lambda cfg: [])
+    monkeypatch.setattr(guest_ip, 'xml', lambda *a: root)
+    monkeypatch.setattr(guest_ip, 'agent', lambda *a, **kw: pytest.fail('config-only must not run guest command'))
+    from test_guest_ip_tool import c
+    monkeypatch.setattr(c, 'STATE_DIR', vm.STATE_DIR)
+    legacy_before = definition.read_bytes()
+    state_before = (vm.STATE_DIR / 'web.json').read_bytes()
+    save = vm.save_network_policy
+    def write_and_interrupt(*a):
+        save(*a)
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(vm, 'save_network_policy', write_and_interrupt)
+    opts = guest_ip.parser().parse_args(['set', 'web', '--ipv6', '2001:db8::99/64', '--config-only', '--no-seed-update', '--yes'])
+    with pytest.raises(KeyboardInterrupt):
+        guest_ip.change(opts)
+    assert vm.read_provisioning('web')['network']['ipv6']['address'] == '2001:db8::99/64'
+    assert guest_ip.journal_load('web')['phase'] == 'GUEST_APPLIED'
+    monkeypatch.setattr(vm, 'save_network_policy', save)
+    assert guest_ip.recover_ip_operation(guest_ip.parser().parse_args(['recover', 'web', '--rollback', '--yes'])) == 0
+    assert vm.read_provisioning('web') == policy
+    assert definition.read_bytes() == legacy_before
+    assert (vm.STATE_DIR / 'web.json').read_bytes() == state_before
+    assert not guest_ip.journal_path('web').exists()

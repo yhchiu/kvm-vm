@@ -153,6 +153,10 @@ def forward_lock() -> Iterator[None]:
         raise ForwardError(f"Cannot acquire lifecycle lock {lock}: {exc}; inspect before removing it") from exc
     try:
         (lock / "owner").write_text(f"pid={os.getpid()} command=kvm-vm-forward\n", encoding="utf-8")
+        operations = sdir / ".ip-operations"
+        if operations.is_symlink() or (operations.exists() and
+                (not operations.is_dir() or any(operations.glob("*.json")))):
+            raise ForwardError("Pending IP operation; resolve with kvm-vm-ip recover NAME before managed writes")
         yield
     finally:
         try:

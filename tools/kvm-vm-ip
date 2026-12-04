@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import importlib.machinery
 import importlib.util
 import ipaddress
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 
 # Use the exact same lifecycle, conflict and provisioning helpers as kvm-vm.
@@ -139,17 +141,17 @@ def target(name):
     return path, cfg
 
 
-def agent(name, mac, changes=None, apply=False):
-    payload = json.dumps({'mac': mac, 'changes': changes or {}, 'apply': apply})
+def agent(name, mac, changes=None, apply=False, *, token=None, fence=False):
+    payload = json.dumps({'mac': mac, 'changes': changes or {}, 'apply': apply, 'token': token, 'fence': fence})
     command = 'exec python3 -c ' + shlex.quote(GUEST_SCRIPT) + ' ' + shlex.quote(payload)
-    return json.loads(core.maintenance_guest_exec(name, command, mutate=apply, timeout_seconds=180 if changes else 60))
+    return json.loads(core.maintenance_guest_exec(name, command, mutate=apply or fence, timeout_seconds=180 if changes else 60))
 
 
 def media(name, target_dev, *args):
     core.run(['virsh', '-c', core.LIBVIRT_URI, 'change-media', name, target_dev, *args, '--live'], capture=True, timeout=20)
 
 
-def prepare_seed(name, desired, roots):
+def prepare_seed(name, desired, roots, *, allow_empty=False):
     state = core.load_state(name)
     directory = core.CLOUD_DIR / name
     seed = directory / 'seed.img'
@@ -160,15 +162,24 @@ def prepare_seed(name, desired, roots):
     metadata = yaml.safe_load(files[3].read_text())
     if not isinstance(metadata, dict) or metadata.get('instance-id') != state.get('instance_id') or not state.get('instance_id'):
         raise Error('Cloud-init instance ID differs from state')
-    targets = [seed_target(root, seed) for root in roots]
+    targets = [seed_target(roots[0], seed)]
+    for root in roots[1:]:
+        if allow_empty and live_seed_empty(root, targets[0], seed):
+            targets.append(targets[0])
+        else:
+            targets.append(seed_target(root, seed))
     if len(set(targets)) != 1:
         raise Error('Live and persistent seed targets differ')
     core.require_cloud_seed_generator()
     return directory, targets[0]
 
 
-def stage_seed(directory, desired):
-    stage = Path(tempfile.mkdtemp(prefix='.ip-seed-', dir=directory))
+def stage_seed(directory, desired, *, token=None):
+    if token is None:
+        stage = Path(tempfile.mkdtemp(prefix='.ip-seed-', dir=directory))
+    else:
+        stage = directory / ('.ip-seed-' + str(uuid.UUID(token)))
+        stage.mkdir(mode=0o700)
     try:
         config = stage / 'network-config'
         config.write_text(yaml.safe_dump(core.cloud_network_data(desired), sort_keys=False))
@@ -179,13 +190,29 @@ def stage_seed(directory, desired):
             old = (directory / name).stat()
             os.chown(stage / name, old.st_uid, old.st_gid)
             os.chmod(stage / name, old.st_mode & 0o777)
+            core.sync_native_path(stage / name)
+        core.sync_native_path(stage)
+        core.sync_native_path(directory)
         return stage
     except BaseException:
         shutil.rmtree(stage)
         raise
 
 
-def install_seed(name, directory, target_dev, stage, running):
+def live_seed_empty(root, target_dev, seed):
+    disks = [d for d in root.findall('./devices/disk[@device="cdrom"]')
+             if d.find('target') is not None and d.find('target').get('dev') == target_dev]
+    if len(disks) != 1 or disks[0].find('readonly') is None:
+        raise Error('Unexpected live CD-ROM target')
+    source = disks[0].find('source')
+    if source is None or not source.attrib:
+        return True
+    if source.get('file') != str(seed):
+        raise Error('Unexpected live CD-ROM source')
+    return False
+
+
+def install_seed(name, directory, target_dev, stage, running, *, allow_empty=False):
     """Keep the canonical source path; eject live before replacing its inode."""
     seed = directory / 'seed.img'
     config = directory / 'network-config'
@@ -193,18 +220,28 @@ def install_seed(name, directory, target_dev, stage, running):
     # Hard link preserves the old inode, owner and label for recovery.
     os.link(seed, old_seed)
     os.link(config, old_config)
+    # Durable recovery links before changing the canonical names or live media.
+    for original in (old_seed, old_config):
+        core.sync_native_path(original)
+    core.sync_native_path(stage)
+    core.sync_native_path(directory)
     ejected = replaced = False
     try:
         if running:
-            media(name, target_dev, '--eject')
+            if not allow_empty or not live_seed_empty(xml(name), target_dev, seed):
+                media(name, target_dev, '--eject')
             ejected = True
         os.replace(stage / 'seed.img', seed)
         replaced = True
         core.restore_selinux([seed])
+        core.sync_native_path(seed)
+        core.sync_native_path(directory)
         if running:
             media(name, target_dev, '--insert', str(seed))
             seed_target(xml(name), seed)
         os.replace(stage / 'network-config', config)
+        core.sync_native_path(config)
+        core.sync_native_path(directory)
     except BaseException as exc:
         # A failed/timed-out media RPC may nevertheless have changed the guest.
         # Do not discard the old media until live XML has been inspected.
@@ -225,11 +262,15 @@ def install_seed(name, directory, target_dev, stage, running):
             if replaced:
                 os.replace(old_seed, seed)
                 core.restore_selinux([seed])
+                core.sync_native_path(seed)
+                core.sync_native_path(directory)
                 ejected = running
             if running and ejected:
                 media(name, target_dev, '--insert', str(seed))
                 seed_target(xml(name), seed)
             os.replace(old_config, config)
+            core.sync_native_path(config)
+            core.sync_native_path(directory)
         except BaseException as rollback:
             raise Error(f'Seed recovery incomplete; preserve {stage}, inspect CD-ROM and files: {rollback}') from exc
         raise Error(f'Seed update failed; original media restored. Guest/YAML may already be updated: {exc}') from exc
@@ -249,7 +290,8 @@ def observe(name, cfg):
         if configured.get('method') == 'static':
             status = 'UNKNOWN' if addresses is None else ('MATCH' if str(ipaddress.ip_interface(configured['address'])) in addresses else 'MISMATCH')
         rows[key] = {'configured': configured, 'observed': addresses, 'status': status}
-    return {'name': name, 'mode': cfg['network']['mode'], **rows}
+    pending = journal_path(name)
+    return {'name': name, 'mode': cfg['network']['mode'], 'pending_operation': pending.exists() or pending.is_symlink(), **rows}
 
 
 def report(args):
@@ -274,11 +316,253 @@ def report(args):
         print(json.dumps(results if not getattr(args, 'name', None) else results[0], indent=2))
     else:
         for item in results:
+            if item['pending_operation']:
+                print(f"{item['name']}: PENDING IP operation; use kvm-vm-ip recover {item['name']}")
             for key in ('ipv4', 'ipv6'):
                 row = item[key]
                 print(f"{item['name']} {item['mode']} {key}: {row['configured'].get('address', row['configured'].get('method'))} -> {', '.join(row['observed']) if row['observed'] is not None else '?'} [{row['status']}]")
     if args.command == 'check':
-        return 1 if any(row[key]['status'] == 'MISMATCH' for row in results for key in ('ipv4', 'ipv6')) else (2 if any(row[key]['status'] == 'UNKNOWN' for row in results for key in ('ipv4', 'ipv6')) else 0)
+        return 1 if any(row['pending_operation'] or row[key]['status'] == 'MISMATCH' for row in results for key in ('ipv4', 'ipv6')) else (2 if any(row[key]['status'] == 'UNKNOWN' for row in results for key in ('ipv4', 'ipv6')) else 0)
+    return 0
+
+
+def journal_path(name):
+    if not core.NAME_RE.fullmatch(name):
+        raise Error('Invalid domain name')
+    return core.STATE_DIR / '.ip-operations' / (name + '.json')
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def ip_policy(cfg):
+    return {key: copy.deepcopy(cfg['network'].get(key, {'method': 'disabled'})) for key in ('ipv4', 'ipv6')}
+
+
+def non_ip_fingerprint(cfg):
+    data = copy.deepcopy(cfg)
+    for key in ('ipv4', 'ipv6'):
+        data['network'].pop(key, None)
+    return fingerprint(data)
+
+
+def identity(name, cfg, running):
+    roots = [xml(name, True)] + ([xml(name)] if running else [])
+    try:
+        identity = str(uuid.UUID(roots[0].findtext('uuid')))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise Error('Cannot bind IP operation to a valid domain UUID') from exc
+    for root in roots:
+        if root.findtext('uuid') != identity or (cfg['vm'].get('uuid') and cfg['vm']['uuid'] != identity):
+            raise Error('Domain identity changed')
+        validate_nic(root, cfg['network'])
+    return identity, roots
+
+
+def journal_write(name, record, *, create=False):
+    path = journal_path(name)
+    data = (json.dumps(record, indent=2, sort_keys=True) + '\n').encode()
+    if create:
+        core.publish_native_record(path, data)
+        core.sync_native_path(path.parent.parent)
+    else:
+        core.replace_record_bytes(path, data)
+
+
+def journal_load(name):
+    path = journal_path(name)
+    if not core.trusted_template_path(path, directory=False) or path.stat().st_mode & 0o077:
+        raise Error('Missing or unsafe private IP operation journal')
+    try:
+        record = json.loads(path.read_text())
+        validate_journal(name, record)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise Error('Invalid IP operation journal; inspect manually') from exc
+    return record
+
+
+def validate_journal(name, record):
+    if (not isinstance(record, dict) or record.get('version') != 1 or record.get('name') != name
+            or record.get('phase') not in ('PREPARED', 'GUEST_APPLYING', 'GUEST_APPLIED', 'POLICY_SAVED', 'SEED_UPDATED', 'COMPLETED')
+            or not isinstance(record.get('config_only'), bool) or not isinstance(record.get('seed_update'), bool)
+            or not isinstance(record.get('families'), list) or not record['families']
+            or len(set(record['families'])) != len(record['families'])
+            or not set(record['families']) <= {'ipv4', 'ipv6'}):
+        raise Error('Invalid IP operation journal; inspect manually')
+    tokens = record.get('tokens')
+    if (not isinstance(tokens, list) or not tokens or tokens[-1] != record['token']
+            or len(set(tokens)) != len(tokens)):
+        raise Error('Invalid IP operation token history')
+    for value in [record['uuid'], *tokens]:
+        if str(uuid.UUID(value)) != value:
+            raise Error('Invalid IP operation identity')
+    for side in ('old', 'new'):
+        if set(record[side]) != {'ipv4', 'ipv6'}:
+            raise Error('Invalid saved IP policy')
+        for key, value in record[side].items():
+            if value.get('method') not in ('static', 'dhcp', 'disabled'):
+                raise Error('Invalid saved IP method')
+            if value['method'] == 'static':
+                family_update(value, int(key[-1]), None, None, None)
+    for key in {'ipv4', 'ipv6'} - set(record['families']):
+        if record['old'][key] != record['new'][key]:
+            raise Error('Invalid unchanged IP family in journal')
+
+
+def journal_phase(name, record, phase):
+    record['phase'] = phase
+    journal_write(name, record)
+
+
+def finish_operation(name, record):
+    journal_phase(name, record, 'COMPLETED')
+    journal_path(name).unlink()
+    core.sync_native_path(journal_path(name).parent)
+
+
+def seed_inputs(seed_info):
+    if not seed_info:
+        return None
+    directory, target_dev = seed_info
+    return {'target': target_dev, **{key: hashlib.sha256((directory / key).read_bytes()).hexdigest()
+                                     for key in ('user-data', 'meta-data')}}
+
+
+def prepare_operation_stage(name, seed_info, desired, record):
+    try:
+        return stage_seed(seed_info[0], desired, token=record['token']) if seed_info else None
+    except BaseException:
+        print(f'ERROR: Pending IP update retained: {journal_path(name)}. Seed preparation interrupted; recover explicitly.', file=sys.stderr)
+        raise
+
+
+def cleanup_stages(seed_info, record):
+    if seed_info is None:
+        return
+    directory = seed_info[0]
+    for token in record['tokens']:
+        path = directory / ('.ip-seed-' + str(uuid.UUID(token)))
+        if path.exists() or path.is_symlink():
+            if path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o077:
+                raise Error('Unexpected seed recovery directory; inspect manually')
+            shutil.rmtree(path)
+    core.sync_native_path(directory)
+
+
+def apply_operation(name, record, path, cfg, desired, changes, seed_info, running, stage=None, *, recovery=False):
+    """Never clear the journal until all requested effects have been verified."""
+    selector = record['uuid']
+    try:
+        if not record['config_only']:
+            journal_phase(name, record, 'GUEST_APPLYING')
+            result = agent(selector, cfg['network']['mac'], changes, apply=True, token=record['token'])
+            print('Guest verified:', ', '.join(result['addresses']))
+            if result.get('backup'):
+                print('Guest backup:', result['backup'])
+        journal_phase(name, record, 'GUEST_APPLIED')
+        # Refuse unexpected policy/identity changes, even on legacy VMs.
+        if target(name) != (path, cfg) or core.domain_state(name) != ('running' if running else 'shut off'):
+            raise Error('Policy or domain state changed during IP update')
+        current_uuid, roots = identity(name, cfg, running)
+        if current_uuid != selector or fingerprint(core.load_state(name)) != record['state_fingerprint']:
+            raise Error('Domain UUID or ownership changed during IP update')
+        if seed_info and seed_inputs(prepare_seed(name, desired, roots, allow_empty=recovery)) != record['seed_inputs']:
+            raise Error('Cloud-init inputs changed during IP update')
+        core.save_network_policy(path, cfg, desired)
+        core.sync_native_path(path.parent)
+        journal_phase(name, record, 'POLICY_SAVED')
+        print('Saved provisioning:' if cfg['vm'].get('uuid') else 'Saved definition:', path)
+        if stage:
+            if recovery:
+                install_seed(selector, *seed_info, stage, running, allow_empty=True)
+            else:
+                install_seed(selector, *seed_info, stage, running)
+            for file in ('seed.img', 'network-config'):
+                core.sync_native_path(seed_info[0] / file)
+            core.sync_native_path(seed_info[0])
+            print('Cloud-init seed updated; instance ID unchanged')
+        journal_phase(name, record, 'SEED_UPDATED')
+        observed_path, observed_cfg = target(name)
+        if (observed_path != path or ip_policy(observed_cfg) != ip_policy(desired)
+                or non_ip_fingerprint(observed_cfg) != record['config_fingerprint']
+                or fingerprint(core.load_state(name)) != record['state_fingerprint']
+                or core.domain_state(name) != ('running' if running else 'shut off')):
+            raise Error('Saved IP policy or ownership verification failed')
+        observed_uuid, roots = identity(name, observed_cfg, running)
+        if observed_uuid != selector:
+            raise Error('Domain UUID changed during IP update')
+        if stage and (seed_inputs(seed_info) != record['seed_inputs'] or any(seed_target(root, seed_info[0] / 'seed.img') != seed_info[1] for root in roots)):
+            raise Error('Seed attachment verification failed')
+        if stage and yaml.safe_load((seed_info[0] / 'network-config').read_text()) != core.cloud_network_data(desired):
+            raise Error('Seed network configuration verification failed')
+        cleanup_stages(seed_info, record)
+        finish_operation(name, record)
+    except BaseException:
+        if journal_path(name).exists():
+            print(f'ERROR: Pending IP update retained: {journal_path(name)}. Use kvm-vm-ip recover {name}.', file=sys.stderr)
+        else:
+            print('ERROR: Final journal cleanup could not be confirmed; inspect policy and seed.', file=sys.stderr)
+        if stage:
+            print(f'Seed staging/recovery files may remain: {stage}', file=sys.stderr)
+        raise
+
+
+@core.lifecycle_exclusive(allow_pending_ip=True)
+def recover_ip_operation(args):
+    name = args.name
+    if core.LIBVIRT_URI not in ('qemu:///system', 'qemu:///session'):
+        raise Error('IP recovery requires a local QEMU connection')
+    record = journal_load(name)
+    if not args.resume and not args.rollback:
+        print(f"{name}: pending IP operation ({record['phase']}); choose --resume or --rollback")
+        print('Previous saved IP policy:', json.dumps(record['old']))
+        print('Requested IP policy:', json.dumps(record['new']))
+        return 1
+    path, cfg = target(name)
+    status = core.domain_state(name)
+    if status not in ('running', 'shut off'):
+        raise Error('Unsupported domain state for recovery')
+    running = status == 'running'
+    domain_uuid, roots = identity(name, cfg, running)
+    if (domain_uuid != record['uuid'] or str(path) != record['policy_path']
+            or non_ip_fingerprint(cfg) != record['config_fingerprint']
+            or fingerprint(core.load_state(name)) != record['state_fingerprint']
+            or ip_policy(cfg) not in (record['old'], record['new'])):
+        raise Error('VM identity, policy or ownership changed; manual recovery required')
+    print('Recovery converges to the ' + ('requested' if args.resume else 'previous saved') + ' IP policy; not an exact guest configuration rollback.')
+    if not args.yes and (not sys.stdin.isatty() or input(f'Recover IP policy of {name}? [y/N] ').strip().lower() not in ('y', 'yes')):
+        raise Error('Recovery requires confirmation (--yes)')
+    if not record['config_only'] and not running:
+        raise Error('Start the verified guest before recovery; guest operation must be fenced')
+    core.check_recovery_metadata(name)
+    core.check_disk_jobs(name)
+    desired = copy.deepcopy(cfg)
+    selected = record['new' if args.resume else 'old']
+    desired['network'].update(copy.deepcopy(selected))
+    changes = {key: selected[key] for key in record['families']}
+    if not record['config_only'] and any(v['method'] == 'disabled' for v in changes.values()):
+        raise Error('Cannot automatically restore a disabled guest family; resume or recover manually')
+    core.check_local_ip_conflicts(desired)
+    seed_info = prepare_seed(name, desired, roots, allow_empty=True) if record['seed_update'] else None
+    if seed_inputs(seed_info) != record['seed_inputs']:
+        raise Error('Cloud-init inputs changed; manual recovery required')
+    if cfg['vm'].get('uuid'):
+        policy = core.read_provisioning(name)
+        policy['network'] = copy.deepcopy(selected)
+        core.validate_provisioning(policy)
+    if not record['config_only']:
+        # Same guest flock as the original command. A fence writes a durable
+        # token tombstone even if the original QGA process has not started yet.
+        if agent(domain_uuid, cfg['network']['mac'], token=record['token'], fence=True).get('fenced') is not True:
+            raise Error('Guest operation fence was not confirmed')
+        agent(domain_uuid, cfg['network']['mac'], changes)
+    # Publish a fresh token before sending any new mutating guest RPC.
+    record['token'] = str(uuid.uuid4())
+    record['tokens'].append(record['token'])
+    journal_phase(name, record, 'PREPARED')
+    stage = prepare_operation_stage(name, seed_info, desired, record)
+    apply_operation(name, record, path, cfg, desired, changes, seed_info, running, stage, recovery=True)
     return 0
 
 
@@ -296,11 +580,7 @@ def change(args):
     running = state == 'running'
     if not running and not args.config_only:
         raise Error('Guest must be running, or use --config-only')
-    roots = [xml(name, True)] + ([xml(name)] if running else [])
-    for root in roots:
-        if cfg['vm'].get('uuid') and root.findtext('uuid') != cfg['vm']['uuid']:
-            raise Error('Native domain identity changed')
-        validate_nic(root, cfg['network'])
+    selector, roots = identity(name, cfg, running)
     if cfg['vm'].get('uuid'):
         policy = core.read_provisioning(name)
         policy['network'] = {k: desired['network'][k] for k in ('ipv4', 'ipv6')}
@@ -332,39 +612,26 @@ def change(args):
     if not args.yes:
         if not sys.stdin.isatty() or input(f'Change IP configuration of {name}? [y/N] ').strip().lower() not in ('y', 'yes'):
             raise Error('Cancelled; use --yes for non-interactive operation')
-    if cfg['vm'].get('uuid'):
-        if target(name) != (path, cfg) or core.domain_state(name) != state:
-            raise Error('Native policy, identity or domain state changed before IP update')
-        for root in [xml(name, True)] + ([xml(name)] if running else []):
-            if root.findtext('uuid') != selector:
-                raise Error('Native domain identity changed')
-            validate_nic(root, cfg['network'])
-    stage = stage_seed(seed_info[0], desired) if seed_info else None
-    try:
-        if not args.config_only:
-            result = agent(selector, cfg['network']['mac'], changes, apply=True)
-            print("Guest verified:", ", ".join(result["addresses"]))
-            if result.get("backup"):
-                print("Guest backup:", result["backup"])
-        core.save_network_policy(path, cfg, desired)
-        print('Saved provisioning:' if cfg['vm'].get('uuid') else 'Saved definition:', path)
-        if stage:
-            install_seed(selector, *seed_info, stage, running)
-            print('Cloud-init seed updated; instance ID unchanged')
-    except BaseException:
-        print('ERROR: Operation may be partially applied. Inspect guest, YAML and seed; retry intended settings or use --config-only after verifying the guest. No automatic reboot.', file=sys.stderr)
-        if stage:
-            print(f'Seed staging/recovery files retained: {stage}', file=sys.stderr)
-        raise
-    else:
-        if stage:
-            shutil.rmtree(stage)
+    domain_uuid, _ = identity(name, cfg, running)
+    if domain_uuid != selector or target(name) != (path, cfg) or core.domain_state(name) != state:
+        raise Error('VM changed before preparing IP operation')
+    token = str(uuid.uuid4())
+    record = {'version': 1, 'name': name, 'uuid': domain_uuid,
+              'token': token, 'tokens': [token], 'phase': 'PREPARED',
+              'policy_path': str(path), 'config_fingerprint': non_ip_fingerprint(cfg),
+              'state_fingerprint': fingerprint(core.load_state(name)),
+              'old': ip_policy(cfg), 'new': ip_policy(desired), 'families': sorted(changes),
+              'config_only': args.config_only, 'seed_update': bool(seed_info),
+              'seed_inputs': seed_inputs(seed_info)}
+    journal_write(name, record, create=True)
+    stage = prepare_operation_stage(name, seed_info, desired, record)
+    apply_operation(name, record, path, cfg, desired, changes, seed_info, running, stage)
     return 0
 
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--version', action='version', version='kvm-vm-ip 0.1.0 (development)')
+    p.add_argument('--version', action='version', version='kvm-vm-ip 0.2.0 (development)')
     sp = p.add_subparsers(dest='command', required=True)
     for command in ('show', 'list', 'check'):
         q = sp.add_parser(command)
@@ -385,6 +652,13 @@ def parser():
     for flag, help_text in [('config-only', 'Update saved definition and seed, not guest OS'), ('no-seed-update', 'Leave cloud-init files and CD-ROM unchanged'), ('dry-run', 'Read-only preflight and preview'), ('yes', 'Skip confirmation')]:
         q.add_argument('--' + flag, action='store_true', help=help_text)
     q.set_defaults(func=change)
+    q = sp.add_parser('recover', help='Inspect or recover a pending IP update')
+    q.add_argument('name')
+    group = q.add_mutually_exclusive_group()
+    group.add_argument('--resume', action='store_true', help='Converge to the requested IP policy')
+    group.add_argument('--rollback', action='store_true', help='Reapply the previous saved IP policy')
+    q.add_argument('--yes', action='store_true')
+    q.set_defaults(func=recover_ip_operation)
     return p
 
 
@@ -392,7 +666,7 @@ def main():
     logging.basicConfig(format='%(levelname)s: %(message)s', level=logging.INFO)
     args = parser().parse_args()
     try:
-        if args.command == 'set' and os.geteuid() != 0:
+        if args.command in ('set', 'recover') and os.geteuid() != 0:
             raise Error('Run IP maintenance as root')
         return args.func(args)
     except (Error, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, ET.ParseError, yaml.YAMLError) as exc:
@@ -413,6 +687,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 os.environ['LC_ALL'] = 'C'
 request = json.loads(sys.argv[1])
@@ -479,6 +754,11 @@ def write(path, content):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         if shutil.which('restorecon'):
             run('restorecon', str(path))
     finally:
@@ -486,16 +766,27 @@ def write(path, content):
             os.unlink(tmp)
 
 
+def sync_path(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def backup_directory():
     folder = Path('/var/backups/kvm-vm-ip')
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(not folder.is_symlink() and folder.stat().st_uid == 0 and not folder.stat().st_mode & 0o077, 'Unsafe backup directory')
-    return Path(tempfile.mkdtemp(prefix='network-', dir=folder))
+    directory = Path(tempfile.mkdtemp(prefix='network-', dir=folder))
+    sync_path(folder.parent); sync_path(folder)
+    return directory
 
 
 def backup_file(path):
     saved = backup_directory() / path.name
     shutil.copy2(path, saved)
+    sync_path(saved); sync_path(saved.parent)
     return str(saved)
 
 
@@ -636,8 +927,47 @@ def nm_apply(uuid, values):
     run('nmcli', '--wait', '20', 'connection', 'up', 'uuid', uuid, 'ifname', nic)
 
 
+def claim_token():
+    token = request.get('token')
+    require(isinstance(token, str) and str(uuid.UUID(token)) == token, 'Invalid IP operation token')
+    folder = Path('/var/backups/kvm-vm-ip')
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(not folder.is_symlink() and folder.stat().st_uid == 0 and not folder.stat().st_mode & 0o077, 'Unsafe backup directory')
+    fd = os.open(folder.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    marker = folder / ('operation-' + token)
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        require(request.get('fence'), 'IP operation already claimed or fenced')
+        # A prior claim may have died before syncing its directory entry.
+        require(not marker.is_symlink() and marker.is_file(), 'Unsafe guest operation marker')
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    else:
+        with os.fdopen(fd, 'w') as stream:
+            stream.write('claimed or fenced\n')
+            stream.flush(); os.fsync(stream.fileno())
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def main():
     global nic
+    if request.get('fence'):
+        claim_token()
+        print(json.dumps({'fenced': True})); return
+    if request['apply']:
+        claim_token()
     links = json.loads(run('ip', '-j', 'link', 'show'))
     nics = [x['ifname'] for x in links if x.get('address', '').lower() == request['mac'].lower()]
     require(len(nics) == 1, 'Unable to identify guest NIC by MAC')
@@ -661,6 +991,7 @@ def main():
         if backend == 'NetworkManager':
             saved = str(backup_directory() / 'nm-profile.json')
             Path(saved).write_text(json.dumps({'uuid': obj, 'properties': old}, indent=2))
+            sync_path(Path(saved)); sync_path(Path(saved).parent)
             nm_apply(obj, new)
         else:
             saved = backup_file(obj)
@@ -672,6 +1003,8 @@ def main():
             else:
                 run('ifup', nic)
         actual = verify()
+        # Flush persistent guest configuration before reporting completion.
+        os.sync()
     except Exception as exc:
         try:
             if backend == 'NetworkManager':

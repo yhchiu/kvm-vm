@@ -2636,8 +2636,28 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
-def lifecycle_exclusive(command):
+def pending_ip_operations(state_dir: Optional[Path] = None) -> List[str]:
+    """A pending IP write reserves both old/new claims until explicit recovery."""
+    directory = (STATE_DIR if state_dir is None else state_dir) / ".ip-operations"
+    if not directory.exists() and not directory.is_symlink():
+        return []
+    if not trusted_template_path(directory, directory=True):
+        raise KVMError("Invalid IP operation directory")
+    # Do not parse untrusted/corrupt records here: their existence is enough.
+    return sorted(p.stem for p in directory.iterdir() if p.suffix == ".json")
+
+
+def check_pending_ip_operations() -> None:
+    pending = pending_ip_operations()
+    if pending:
+        raise KVMError("Pending IP operation(s): " + ", ".join(pending) +
+                       "; run kvm-vm-ip recover NAME before managed writes")
+
+
+def lifecycle_exclusive(command=None, *, allow_pending_ip=False):
     """Serialize local lifecycle commands sharing STATE_DIR; stale locks fail closed."""
+    if command is None:
+        return functools.partial(lifecycle_exclusive, allow_pending_ip=allow_pending_ip)
     @functools.wraps(command)
     def invoke(args):
         lock = STATE_DIR / ".lifecycle-lock"
@@ -2649,7 +2669,8 @@ def lifecycle_exclusive(command):
                 raise KVMError(
                     f"Another lifecycle operation or interrupted attempt owns {lock}. "
                     "Check its owner and domain/storage state; remove the lock only after "
-                    "confirming no operation is running and recovery is complete."
+                    "confirming no operation is running and recovery is complete. "
+                    "For a pending IP journal, follow the IP recovery runbook to remove only the stale lock before recover."
                 ) from exc
         except PermissionError as exc:
             detail = exc.strerror or str(exc)
@@ -2667,6 +2688,10 @@ def lifecycle_exclusive(command):
                     f"Cannot write the lifecycle lock at {lock} ({detail}). "
                     "Lifecycle commands need a writable state directory; run kvm-vm as root."
                 ) from exc
+            # Recovery itself holds this same lock; all other managed writes
+            # fail closed while old/new static claims may be ambiguous.
+            if not allow_pending_ip:
+                check_pending_ip_operations()
             return command(args)
         finally:
             try:

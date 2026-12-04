@@ -1,0 +1,369 @@
+"""Phase 9.4: real host files and process death, simulated libvirt/QGA."""
+import copy
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+from types import SimpleNamespace
+import uuid
+
+import pytest
+
+from test_guest_ip_tool import m, c, cfg, args, domain, guest
+from test_native_companions import nat, forward
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    path = tmp_path / 'definition.yaml'
+    path.write_text(m.yaml.safe_dump(cfg()))
+    cloud = tmp_path / 'cloud' / 'web01'
+    cloud.mkdir(parents=True, exist_ok=True)
+    seed = cloud / 'seed.img'
+    seed.write_text('original image')
+    (cloud / 'network-config').write_text(m.yaml.safe_dump(c.cloud_network_data(cfg())))
+    (cloud / 'user-data').write_text('#cloud-config\n')
+    (cloud / 'meta-data').write_text('instance-id: original\n')
+    state = {'managed_by': 'kvm-vm', 'name': 'web01', 'version': 1,
+             'definition': str(path), 'seed': str(seed), 'instance_id': 'original'}
+    (tmp_path / 'web01.json').write_text(json.dumps(state))
+    monkeypatch.setattr(c, 'STATE_DIR', tmp_path)
+    monkeypatch.setattr(c, 'CLOUD_DIR', cloud.parent)
+    monkeypatch.setattr(m, 'target', lambda name: (path, m.yaml.safe_load(path.read_text())))
+    monkeypatch.setattr(c, 'domain_state', lambda name: 'running')
+    for method in ('check_recovery_metadata', 'check_disk_jobs', 'check_local_ip_conflicts', 'require_cloud_seed_generator', 'restore_selinux'):
+        monkeypatch.setattr(c, method, lambda *a, **kw: None)
+    def generate(out, user, meta, network):
+        out.write_text('seed: ' + network.read_text())
+    monkeypatch.setattr(c, 'create_cloud_seed', generate)
+    data = SimpleNamespace(path=path, cloud=cloud, seed=seed, state=state, attached=True,
+                           guest=copy.deepcopy(m.ip_policy(cfg())), events=[], claimed=set(), fail=None)
+    def fake_xml(name, inactive=False):
+        return domain(seed, attached=inactive or data.attached)
+    monkeypatch.setattr(m, 'xml', fake_xml)
+    def fake_media(name, target, *opts):
+        assert name == '12345678-1234-4234-8234-123456789abc'
+        if opts[0] == '--eject':
+            assert data.attached
+            data.attached = False
+        else:
+            assert not data.attached
+            if data.fail == 'insert':
+                data.fail = None
+                raise m.Error('injected insert failure')
+            data.attached = True
+    monkeypatch.setattr(m, 'media', fake_media)
+    def fake_agent(name, mac, changes=None, apply=False, *, token=None, fence=False):
+        assert name == '12345678-1234-4234-8234-123456789abc'
+        if fence:
+            data.events.append(('fence', token))
+            if data.fail == 'busy':
+                raise m.Error('Guest operation still running')
+            data.claimed.add(token)
+            return {'fenced': True}
+        if not apply:
+            return {'backend': 'netplan', 'addresses': []}
+        assert token not in data.claimed
+        record = m.journal_load('web01')
+        assert record['phase'] == 'GUEST_APPLYING' and record['token'] == token
+        data.claimed.add(token)
+        data.events.append(('apply', token))
+        data.guest.update(copy.deepcopy(changes))
+        if data.fail == 'interrupt':
+            raise KeyboardInterrupt()
+        if data.fail == 'timeout':
+            raise subprocess.TimeoutExpired('guest-exec', 180)
+        if data.fail == 'kill':
+            os.kill(os.getpid(), signal.SIGKILL)
+        if data.fail == 'term':
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTERM)
+        return {'addresses': [v['address'] for v in data.guest.values() if v['method'] == 'static']}
+    monkeypatch.setattr(m, 'agent', fake_agent)
+    return data
+
+
+def set_ip(*flags):
+    return m.change(args('--ipv4', '192.0.2.20/24', '--yes', *flags))
+
+
+def recover(*flags):
+    return m.recover_ip_operation(m.parser().parse_args(['recover', 'web01', *flags]))
+
+
+def pending():
+    return m.journal_load('web01')
+
+
+def assert_converged(lab, addr, *, seed=True, guest=True):
+    assert m.yaml.safe_load(lab.path.read_text())['network']['ipv4']['address'] == addr
+    if guest:
+        assert lab.guest['ipv4']['address'] == addr
+    if seed:
+        assert addr in (lab.cloud / 'network-config').read_text()
+        assert addr in lab.seed.read_text()
+        assert lab.attached
+    assert (lab.cloud / 'meta-data').read_text() == 'instance-id: original\n'
+    assert (lab.cloud / 'user-data').read_text() == '#cloud-config\n'
+    assert not m.journal_path('web01').exists()
+    assert not list(lab.cloud.glob('.ip-seed-*'))
+    assert not (c.STATE_DIR / '.lifecycle-lock').exists()
+
+
+def test_success_and_dry_run(lab):
+    assert m.change(args('--ipv4', '192.0.2.20/24', '--dry-run')) == 0
+    assert not m.journal_path('web01').exists()
+    assert set_ip() == 0
+    assert_converged(lab, '192.0.2.20/24')
+
+
+@pytest.mark.parametrize('failure,exc', [('interrupt', KeyboardInterrupt), ('timeout', subprocess.TimeoutExpired)])
+@pytest.mark.parametrize('action,expected', [('--resume', '192.0.2.20/24'), ('--rollback', '192.0.2.10/24')])
+def test_guest_mutated_then_interrupted(lab, failure, exc, action, expected):
+    lab.fail = failure
+    with pytest.raises(exc):
+        set_ip()
+    record = pending()
+    assert record['phase'] == 'GUEST_APPLYING'
+    assert lab.guest['ipv4']['address'] == '192.0.2.20/24'
+    assert '192.0.2.10/24' in lab.path.read_text()
+    assert lab.seed.read_text() == 'original image'
+    assert not (c.STATE_DIR / '.lifecycle-lock').exists()
+    with pytest.raises(m.Error, match='Pending IP operation'):
+        set_ip()
+    lab.fail = 'busy'
+    with pytest.raises(m.Error, match='still running'):
+        recover(action, '--yes')
+    assert pending()['token'] == record['token']
+    lab.fail = None
+    assert recover(action, '--yes') == 0
+    assert ('fence', record['token']) in lab.events
+    assert lab.events[-1][0] == 'apply' and lab.events[-1][1] != record['token']
+    assert_converged(lab, expected)
+
+
+def test_policy_write_failure(lab, monkeypatch):
+    save = c.save_network_policy
+    def fail(*a):
+        raise OSError('injected ENOSPC')
+    monkeypatch.setattr(c, 'save_network_policy', fail)
+    with pytest.raises(OSError):
+        set_ip()
+    assert pending()['phase'] == 'GUEST_APPLIED'
+    monkeypatch.setattr(c, 'save_network_policy', save)
+    assert recover('--resume', '--yes') == 0
+    assert_converged(lab, '192.0.2.20/24')
+
+
+def test_seed_insert_failure_then_rollback(lab):
+    lab.fail = 'insert'
+    with pytest.raises(m.Error, match='original media restored'):
+        set_ip()
+    assert pending()['phase'] == 'POLICY_SAVED'
+    assert '192.0.2.20/24' in lab.path.read_text()
+    assert lab.seed.read_text() == 'original image'
+    assert recover('--rollback', '--yes') == 0
+    assert_converged(lab, '192.0.2.10/24')
+
+
+def test_recovery_of_ejected_media(lab, monkeypatch):
+    install = m.install_seed
+    def interrupt(name, directory, dev, stage, running):
+        lab.attached = False
+        os.replace(stage / 'seed.img', lab.seed)
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(m, 'install_seed', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        set_ip()
+    assert pending()['phase'] == 'POLICY_SAVED'
+    assert not lab.attached
+    monkeypatch.setattr(m, 'install_seed', install)
+    assert recover('--resume', '--yes') == 0
+    assert_converged(lab, '192.0.2.20/24')
+
+
+def test_recovery_refuses_unrelated_edit_and_changed_uuid(lab, monkeypatch):
+    lab.fail = 'interrupt'
+    with pytest.raises(KeyboardInterrupt):
+        set_ip()
+    original = lab.path.read_bytes()
+    data = m.yaml.safe_load(original)
+    data['network']['bridge'] = 'br9'
+    lab.path.write_text(m.yaml.safe_dump(data))
+    with pytest.raises(m.Error):
+        recover('--resume', '--yes')
+    lab.path.write_bytes(original)
+    original_xml = m.xml
+    def changed(*a):
+        root = original_xml(*a)
+        root.find('uuid').text = str(uuid.uuid4())
+        return root
+    monkeypatch.setattr(m, 'xml', changed)
+    with pytest.raises(m.Error):
+        recover('--resume', '--yes')
+    assert pending()['phase'] == 'GUEST_APPLYING'
+
+
+def test_changed_cloud_inputs_refused(lab):
+    lab.fail = 'interrupt'
+    with pytest.raises(KeyboardInterrupt):
+        set_ip()
+    (lab.cloud / 'user-data').write_text('changed')
+    with pytest.raises(m.Error, match='Cloud-init inputs changed'):
+        recover('--resume', '--yes')
+    assert pending()['phase'] == 'GUEST_APPLYING'
+
+
+def test_config_only_recovery_never_contacts_guest(lab, monkeypatch):
+    monkeypatch.setattr(m, 'agent', lambda *a, **kw: pytest.fail('guest contacted'))
+    save = c.save_network_policy
+    monkeypatch.setattr(c, 'save_network_policy', lambda *a: (_ for _ in ()).throw(OSError('write failure')))
+    with pytest.raises(OSError):
+        set_ip('--config-only', '--no-seed-update')
+    assert pending()['config_only'] and not pending()['seed_update']
+    monkeypatch.setattr(c, 'save_network_policy', save)
+    assert recover('--resume', '--yes') == 0
+    assert lab.seed.read_text() == 'original image'
+    assert_converged(lab, '192.0.2.20/24', seed=False, guest=False)
+
+
+def test_block_other_managed_writes(lab, monkeypatch):
+    lab.fail = 'interrupt'
+    with pytest.raises(KeyboardInterrupt):
+        set_ip()
+    @c.lifecycle_exclusive
+    def mutation(_):
+        pytest.fail('pending operation allowed a mutation')
+    with pytest.raises(c.KVMError, match='Pending IP operation'):
+        mutation(None)
+    for tool, lock, error in [(nat, nat.nat_ip_lock, nat.NatIpError), (forward, forward.forward_lock, forward.ForwardError)]:
+        monkeypatch.setattr(tool, 'state_dir', lambda: c.STATE_DIR)
+        with pytest.raises(error, match='Pending IP operation'):
+            with lock():
+                pytest.fail('pending operation allowed companion mutation')
+    assert not (c.STATE_DIR / '.lifecycle-lock').exists()
+
+
+@pytest.mark.parametrize('failure,signum', [('kill', signal.SIGKILL), ('term', signal.SIGTERM)])
+def test_process_death_leaves_persistent_journal_and_lock(lab, failure, signum):
+    # A fresh interpreter avoids fork() in a multithreaded test runner. The
+    # child rebuilds the same file-backed lab, then terminates during apply.
+    script = """
+import sys
+from pathlib import Path
+import pytest
+import test_guest_ip_recovery as test
+lab = test.lab.__wrapped__(Path(sys.argv[1]), pytest.MonkeyPatch())
+lab.fail = sys.argv[2]
+test.set_ip()
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent))
+    proc = subprocess.Popen([sys.executable, '-c', script, str(c.STATE_DIR), failure], env=env)
+    try:
+        assert proc.wait(timeout=20) == -signum
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    pid = proc.pid
+    record = pending()
+    assert record['phase'] == 'GUEST_APPLYING'
+    lock = c.STATE_DIR / '.lifecycle-lock'
+    assert str(pid) in (lock / 'owner').read_text()
+    with pytest.raises(m.Error, match='lifecycle operation'):
+        recover('--resume', '--yes')
+    # Operator has confirmed the process is dead; remove only its stale lock.
+    (lock / 'owner').unlink()
+    lock.rmdir()
+    lab.fail = None
+    assert recover('--resume', '--yes') == 0
+    assert_converged(lab, '192.0.2.20/24')
+
+
+def test_guest_token_fence_rejects_delayed_apply(tmp_path, monkeypatch):
+    ns = guest(monkeypatch, {})
+    # Use real local marker files, simulate a root-owned guest backup directory
+    # even when the offline suite runs as an unprivileged test user.
+    class GuestPath(type(Path())):
+        def stat(self, *a, **kw):
+            info = super().stat(*a, **kw)
+            return SimpleNamespace(st_uid=0, st_mode=info.st_mode)
+    ns['Path'] = lambda p: GuestPath(tmp_path / p.lstrip('/'))
+    token = str(uuid.uuid4())
+    ns['request'].update(token=token, fence=True)
+    ns['claim_token']()
+    ns['claim_token']()  # repeat fence is safe
+    ns['request']['fence'] = False
+    with pytest.raises(RuntimeError, match='already claimed or fenced'):
+        ns['claim_token']()
+    ns['request']['token'] = str(uuid.uuid4())
+    ns['claim_token']()  # new attempt is allowed once
+    with pytest.raises(RuntimeError, match='already claimed or fenced'):
+        ns['claim_token']()
+
+
+def test_invalid_journal_blocks_writes(lab):
+    journal = m.journal_path('web01')
+    journal.parent.mkdir(mode=0o700)
+    journal.write_text('not json')
+    journal.chmod(0o600)
+    with pytest.raises(c.KVMError, match='Pending IP operation'):
+        set_ip()
+    with pytest.raises(m.Error, match="Invalid IP operation journal"):
+        recover('--resume', '--yes')
+    assert journal.read_text() == 'not json'
+
+
+def test_legacy_restore_rejects_pending_ip(lab):
+    import restore_recovery_point as restore
+    journal = m.journal_path('web01')
+    journal.parent.mkdir(mode=0o700)
+    journal.write_text('{}')
+    with pytest.raises(RuntimeError, match='Pending IP operation'):
+        restore.require_legacy_only_destination(c.STATE_DIR, c.STATE_DIR / 'provisioning')
+
+
+def test_pending_ip_drift_is_reported_even_for_corrupt_journal(tmp_path):
+    from test_configuration_drift import DriftTest, lookup
+    case = DriftTest()
+    case.setUp()
+    try:
+        directory = case.directory / '.ip-operations'
+        directory.mkdir()
+        (directory / 'vm1.json').write_text('not json; secret marker')
+        rc, rows = case.rows()
+        assert rc == 1
+        assert lookup(rows, 'ip.operation_pending', 'management')['status'] == 'MISMATCH'
+        assert lookup(rows, 'network.ipv4', 'guest-runtime')['status'] == 'MATCH'
+        # State has become unreadable; the pending finding remains visible.
+        (case.directory / 'vm1.json').write_text('bad state')
+        rc, rows = case.rows()
+        assert rc == 2
+        assert lookup(rows, 'ip.operation_pending', 'management')['status'] == 'MISMATCH'
+    finally:
+        case.doCleanups()
+
+
+def test_preparation_failure_is_recoverable(lab, monkeypatch):
+    generator = c.create_cloud_seed
+    monkeypatch.setattr(c, 'create_cloud_seed', lambda *a: (_ for _ in ()).throw(OSError('generator failed')))
+    with pytest.raises(OSError):
+        set_ip()
+    assert pending()['phase'] == 'PREPARED'
+    assert not lab.events
+    assert lab.seed.read_text() == 'original image'
+    monkeypatch.setattr(c, 'create_cloud_seed', generator)
+    assert recover('--resume', '--yes') == 0
+    assert_converged(lab, '192.0.2.20/24')
+
+
+def test_no_seed_update_recovery(lab):
+    lab.fail = 'interrupt'
+    with pytest.raises(KeyboardInterrupt):
+        set_ip('--no-seed-update')
+    lab.fail = None
+    assert recover('--resume', '--yes') == 0
+    assert lab.seed.read_text() == 'original image'
+    assert_converged(lab, '192.0.2.20/24', seed=False)
