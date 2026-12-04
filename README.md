@@ -17,6 +17,7 @@ See [What kvm-vm does not do](#what-kvm-vm-does-not-do).
 - [Quick start](#quick-start)
 - [Everyday commands](#everyday-commands)
 - [Documentation](#documentation)
+- [Upgrade and migration](docs/upgrade.md)
 - [Safety rules](#safety-rules)
 - [Requirements](#requirements)
 - [What kvm-vm does not do](#what-kvm-vm-does-not-do)
