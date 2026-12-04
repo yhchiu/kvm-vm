@@ -731,6 +731,12 @@ def addresses():
             if x.get('scope') == 'global' and not x.get('tentative') and not x.get('dadfailed')]
 
 
+def has_gateway(routes, gateway):
+    # Linux may merge the explicit IPv6 route and an RA route into ECMP.
+    return any(hop.get('dev') == nic and hop.get('gateway') == gateway
+               for route in routes for hop in route.get('nexthops', [route]))
+
+
 def verify():
     # DHCP convergence and IPv6 DAD are asynchronous. This verifies addresses
     # and explicit default gateways, not remote reachability or DHCP leases.
@@ -744,8 +750,8 @@ def verify():
             if cfg['method'] == 'static':
                 valid &= str(ip.ip_interface(cfg['address'])) in matching
                 if cfg.get('gateway'):
-                    routes = json.loads(run('ip', '-j', '-' + str(family), 'route', 'show', 'default', 'dev', nic))
-                    valid &= any(r.get('gateway') == cfg['gateway'] for r in routes)
+                    routes = json.loads(run('ip', '-j', '-' + str(family), 'route', 'show', 'default'))
+                    valid &= has_gateway(routes, cfg['gateway'])
             else:
                 valid &= bool(matching)
         if valid:

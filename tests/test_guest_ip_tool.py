@@ -119,6 +119,16 @@ def guest(monkeypatch, changes):
     return ns
 
 
+def test_guest_default_gateway_on_bound_nic(monkeypatch):
+    ns = guest(monkeypatch, {})
+    gateway = '2001:db8::1'
+    explicit = {'dev': 'eth0', 'gateway': gateway}
+    ra = {'dev': 'eth0', 'gateway': 'fe80::1'}
+    assert ns['has_gateway']([explicit], gateway)
+    assert ns['has_gateway']([{'nexthops': [ra, explicit]}], gateway)
+    assert not ns['has_gateway']([{'nexthops': [ra, dict(explicit, dev='eth1')]}], gateway)
+
+
 def test_netplan(tmp_path, monkeypatch):
     path = tmp_path / 'etc/netplan/50-cloud-init.yaml'; path.parent.mkdir(parents=True)
     path.write_text('network:\n  version: 2\n  ethernets:\n    eth0:\n      accept-ra: true\n      addresses: [192.0.2.10/24, "2001:db8::10/64"]\n')
