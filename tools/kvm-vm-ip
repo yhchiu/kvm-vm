@@ -12,6 +12,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -383,13 +384,27 @@ def journal_load(name):
 
 
 def validate_journal(name, record):
-    if (not isinstance(record, dict) or record.get('version') != 1 or record.get('name') != name
+    if (not isinstance(record, dict) or type(record.get('version')) is not int
+            or record['version'] != 1 or record.get('name') != name
             or record.get('phase') not in ('PREPARED', 'GUEST_APPLYING', 'GUEST_APPLIED', 'POLICY_SAVED', 'SEED_UPDATED', 'COMPLETED')
             or not isinstance(record.get('config_only'), bool) or not isinstance(record.get('seed_update'), bool)
             or not isinstance(record.get('families'), list) or not record['families']
             or len(set(record['families'])) != len(record['families'])
             or not set(record['families']) <= {'ipv4', 'ipv6'}):
         raise Error('Invalid IP operation journal; inspect manually')
+    if not isinstance(record.get('policy_path'), str) or not record['policy_path']:
+        raise Error('Invalid IP operation journal policy path')
+    digests = [record.get('config_fingerprint'), record.get('state_fingerprint')]
+    inputs = record['seed_inputs']
+    if record['seed_update']:
+        if (not isinstance(inputs, dict) or set(inputs) != {'target', 'user-data', 'meta-data'}
+                or not isinstance(inputs['target'], str) or not inputs['target']):
+            raise Error('Invalid IP operation journal seed inputs')
+        digests.extend([inputs['user-data'], inputs['meta-data']])
+    elif inputs is not None:
+        raise Error('Invalid IP operation journal seed inputs')
+    if any(not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value) for value in digests):
+        raise Error('Invalid IP operation journal fingerprint')
     tokens = record.get('tokens')
     if (not isinstance(tokens, list) or not tokens or tokens[-1] != record['token']
             or len(set(tokens)) != len(tokens)):

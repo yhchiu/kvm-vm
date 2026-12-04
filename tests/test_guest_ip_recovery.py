@@ -317,6 +317,26 @@ def test_invalid_journal_blocks_writes(lab):
     assert journal.read_text() == 'not json'
 
 
+@pytest.mark.parametrize('field,bad_value', [
+    ('policy_path', None),
+    ('state_fingerprint', 'incomplete'),
+    ('config_fingerprint', 123),
+    ('seed_inputs', {}),
+    ('version', True),
+])
+def test_inspection_rejects_incomplete_journal(lab, field, bad_value):
+    lab.fail = 'interrupt'
+    with pytest.raises(KeyboardInterrupt):
+        set_ip()
+    record = pending()
+    record[field] = bad_value
+    m.journal_write('web01', record)
+    before = m.journal_path('web01').read_bytes()
+    with pytest.raises(m.Error, match='Invalid IP operation journal'):
+        recover()
+    assert m.journal_path('web01').read_bytes() == before
+
+
 def test_legacy_restore_rejects_pending_ip(lab):
     import restore_recovery_point as restore
     journal = m.journal_path('web01')
