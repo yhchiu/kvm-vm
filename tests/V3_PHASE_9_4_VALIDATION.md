@@ -15,6 +15,19 @@ State v2 and the actual provisioning writer. The previous seed/media tests
 remain in `test_guest_ip_tool.py`.
 
 Evidence and final run results are recorded in `tests/evidence/v3-phase-9-4/`.
+
+| Run | Result |
+|---|---|
+| New recovery module | 21 tests (parameterized cases), plus one new native recovery regression |
+| Final targeted run (overlaps related selection) | 87 passed |
+| Fixed final related selection at `0d123a2f19e743ca940fb5cbad630c472d5f0bb7` | 953 passed, 1 skipped, 6 deselected (35.18 s) |
+| Complete non-E2E attempt at `412ccb5251abc72b71a41649b391631b30401125` | Timed out at 190 s, exit 124; three failure indicators without a completed traceback/summary |
+
+The six deselected cases are listed in the saved command. Their failures or
+successes must not be inferred from the related selection. The original Phase 9
+full suites passed on the remote host before this change; both gate modes must
+be revalidated on the final release candidate.
+
 No KVM E2E or actual cloud-init seed generation is asserted by these tests.
 
 ## Required independent real-host acceptance
