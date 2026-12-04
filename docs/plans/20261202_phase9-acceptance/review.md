@@ -211,13 +211,13 @@ assertions were not lowered.
 
 ## Release decision
 
-Section 18 of the acceptance task is not satisfied:
+This acceptance session is closed. Section 18 of the acceptance task is
+not satisfied, so `v3.0.0` is not tagged:
 
 - Snapshot create, rollback, and delete passed after this host moved from libvirt 9.0.0 to 11.3.0. QEMU stayed 7.2.22.
-- Macvtap runtime traffic was not verified. The only unused physical port has no carrier, and a macvlan on that port stays `LOWERLAYERDOWN`. The management NIC was not used.
-- The production gate is still off, by design, until those gaps are closed
-  or explicitly accepted as documented limitations that do not affect the
-  supported range.
+- Macvtap runtime traffic was skipped and is not verified. The only unused physical port has no carrier, and a macvlan on that port stays `LOWERLAYERDOWN`. The management NIC was not used.
+- Host reboot checks were not run. An interrupted guest IP change can leave the guest on the new address while saved policy stays on the old one.
+- The production gate stays off.
 
 The supported snapshot range in `docs/snapshots.md` is unchanged. Passing
 the 9.9 floor on another host would still need that host's own acceptance

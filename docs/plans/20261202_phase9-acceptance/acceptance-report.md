@@ -6,14 +6,29 @@ passwords, and disk images are not included.
 
 ## Recommendation
 
-Do not enable the production cutover. Do not tag `v3.0.0`.
+This acceptance session is closed. Do not enable the production cutover.
+Do not tag `v3.0.0`. The version stays `2.1.0`.
 
 The security findings from this review are fixed, and both gate settings
 pass the offline suite. Snapshot create, rollback, and delete passed after
 this host's libvirt was upgraded from 9.0.0 to 11.3.0. QEMU stayed 7.2.22
-and the existing guests were not restarted. Macvtap runtime traffic was
-not verified: the unused physical port has no carrier, and a macvlan added
-on that port stays `LOWERLAYERDOWN`. That item remains open.
+and the existing guests were not restarted.
+
+These items are still open, so section 18 is not met:
+
+- Macvtap runtime traffic was skipped at the operator's request. The unused
+  physical port has no carrier, and a macvlan on it stays `LOWERLAYERDOWN`.
+  The management NIC was not used. This is not a passed result.
+- Host reboot checks were not run. They were held so they could be done
+  once, together, only after an explicit go-ahead. That set is forward-rule
+  persistence across a host reboot, and the safe host reboot in section 15.
+  Restarting `libvirtd` was done and is not a host reboot.
+- Guest IP on this host did not cover every declared row. IPv6 static and
+  DHCPv6 transitions were not run. Ubuntu netplan and AlmaLinux or Rocky
+  NetworkManager were not run as their own images. A changed Macvtap parent
+  was not checked. An IP change interrupted by SIGINT is not atomic: the
+  guest can reach the new address while provisioning and the canonical seed
+  stay on the old one.
 
 ## Documents
 
@@ -406,8 +421,18 @@ are marked `e2e`.
 
 ## Evidence index
 
-Detailed logs stay on the lab host under `/path/to/lab-artifact`.
-They are not committed. They contain lab addresses and must not be copied
-into git. The credential file used for the password-reset check is mode
-`0600` and is not in that evidence tree. A SHA256 list of the text logs
-is produced with the delivery archive, not from log bodies.
+Detailed logs stay on the lab host under its phase 9 evidence directory.
+They are not committed. They contain lab addresses, guest identifiers, and
+must not be copied into git. The credential file used for the password-reset
+check is mode `0600` and is not in that evidence tree. Disk images and
+private keys are not part of the delivery archive.
+
+The delivery set built from the commit that contains this report has four
+pieces: a repository zip with git history, a `git am` patch from the
+takeover commit `0d75bc6f2328505831f5130b0535e3bcc477e84c`, a SHA256 list of
+the text logs, and a summary written from live git queries. Reproduce the
+hash list on the lab host with `find` over the phase 9 evidence directory,
+restricted to regular files whose names end in `.txt`, sorted, then
+`sha256sum`. Do not add overlapping pytest runs together. The authoritative
+full offline result remains `ecb4878` / lab `cd109d3`: 1305 passed, 4
+skipped, 31 deselected, on both gates.

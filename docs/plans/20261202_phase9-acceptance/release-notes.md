@@ -61,6 +61,13 @@ and state v1 archived before `migrate activate`.
   1.9.15 package does not write them. 2.55 does.
 - Native drift reports seed ISO contents as `UNKNOWN`.
 - Macvtap still cannot be reached from the host that owns the parent NIC.
+  Runtime traffic was not verified in this acceptance.
+- A guest IP change is not atomic. SIGINT during the guest apply can leave
+  the guest on the new address while provisioning and the canonical seed
+  stay on the old address. The tool keeps the staging directory and releases
+  the lifecycle lock.
+- Forward rules were not checked across a host reboot. Restarting libvirtd
+  does not answer that question.
 - When NetworkManager takes over a NIC, the link-local address can remain
   while its interface identifier changes. The verified-address line lists
   only addresses that are no longer tentative.
@@ -85,10 +92,11 @@ and state v1 archived before `migrate activate`.
 
 ## Why this is not v3.0.0
 
-Snapshot create, rollback, and delete passed on the lab host after
-libvirt 11.3.0 was installed. QEMU stayed 7.2.22. Macvtap traffic was not
+This acceptance session is closed without a release. Snapshot create,
+rollback, and delete passed on the lab host after libvirt 11.3.0 was
+installed. QEMU stayed 7.2.22. Macvtap traffic was skipped and is not
 verified: the only unused physical port has no carrier, a macvlan on that
-port does not deliver frames, and the management NIC was not used. The
-production gate stays off until that gap is accepted as a limit of this
-host or covered on a cabled parent. See
+port does not deliver frames, and the management NIC was not used. Host
+reboot checks were not run. An interrupted guest IP change is not atomic.
+The production gate stays off. See
 [the acceptance report](acceptance-report.md).
