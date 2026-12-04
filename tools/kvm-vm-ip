@@ -206,7 +206,11 @@ def live_seed_empty(root, target_dev, seed):
     if len(disks) != 1 or disks[0].find('readonly') is None:
         raise Error('Unexpected live CD-ROM target')
     source = disks[0].find('source')
-    if source is None or not source.attrib:
+    if source is None or (len(source) == 0 and not source.attrib):
+        return True
+    # libvirt can retain its runtime backing-chain index after live eject.
+    if (disks[0].get('type') == 'file' and len(source) == 0
+            and set(source.attrib) == {'index'} and re.fullmatch('[0-9]+', source.get('index'))):
         return True
     if source.get('file') != str(seed):
         raise Error('Unexpected live CD-ROM source')
@@ -249,11 +253,7 @@ def install_seed(name, directory, target_dev, stage, running, *, allow_empty=Fal
         try:
             if running:
                 live = xml(name)
-                disk = next(d for d in live.findall('./devices/disk[@device="cdrom"]') if d.find('target') is not None and d.find('target').get('dev') == target_dev)
-                attached = disk.find('source')
-                if attached is not None and attached.get('file'):
-                    if attached.get('file') != str(seed):
-                        raise Error('Unexpected live CD-ROM source')
+                if not live_seed_empty(live, target_dev, seed):
                     if replaced:
                         media(name, target_dev, '--eject')
                     else:

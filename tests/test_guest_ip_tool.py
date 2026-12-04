@@ -56,6 +56,18 @@ def domain(seed, attached=True):
     return ET.fromstring(f'<domain><uuid>12345678-1234-4234-8234-123456789abc</uuid><devices><interface type="bridge"><mac address="52:54:00:12:34:56"/><source bridge="br0"/></interface><disk device="cdrom">{source}<target dev="sda"/><readonly/></disk></devices></domain>')
 
 
+def test_index_only_ejected_media(tmp_path):
+    seed = tmp_path / 'seed.img'
+    root = domain(seed, attached=False)
+    disk = root.find('./devices/disk')
+    disk.set('type', 'file')
+    source = ET.SubElement(disk, 'source', index='15')
+    assert m.live_seed_empty(root, 'sda', seed)
+    source.set('file', str(tmp_path / 'other.iso'))
+    with pytest.raises(m.Error, match='Unexpected live CD-ROM source'):
+        m.live_seed_empty(root, 'sda', seed)
+
+
 @pytest.mark.parametrize('fail', [False, True])
 def test_live_seed(tmp_path, monkeypatch, fail):
     seed = tmp_path / 'seed.img'; seed.write_text('old image')
