@@ -851,6 +851,20 @@ class TestMakeCloudFiles:
         assert data["users"][0]["primary_group"] == user
         assert user in data["users"][0]["groups"]
 
+    @pytest.mark.parametrize("distro,enabled", [("rocky9", True), ("almalinux8", True), ("debian12", False)])
+    def test_network_boot_events(self, tmp_path, monkeypatch, distro, enabled):
+        monkeypatch.setattr(kvm_vm, "CLOUD_DIR", tmp_path / "cloud")
+        raw = _minimal_raw(storage={"image": {"distro": distro}})
+        raw["network"].update(mode="bridge", bridge="br0")
+        cfg = kvm_vm.normalize_definition(raw)
+        with patch("kvm_vm.create_cloud_seed", side_effect=lambda seed, *args: seed.touch()):
+            user, _, _, _ = kvm_vm.make_cloud_files(cfg, tmp_path)
+        files = kvm_vm.yaml.safe_load(user.read_text()).get("write_files", [])
+        assert bool(files) == enabled
+        if enabled:
+            assert files[0]["path"] == "/etc/cloud/cloud.cfg.d/91-kvm-vm-network.cfg"
+            assert kvm_vm.yaml.safe_load(files[0]["content"])["updates"]["network"]["when"] == ["boot-new-instance", "boot"]
+
     @staticmethod
     def make_user_data(tmp_path, monkeypatch, port, **kwargs):
         monkeypatch.setattr(kvm_vm, "CLOUD_DIR", tmp_path / "cloud-init")

@@ -418,3 +418,34 @@ def test_multiple_pending_records_are_not_blindly_recovered(lab):
     with pytest.raises(m.Error, match='Multiple or invalid pending IP records'):
         recover('--resume', '--yes')
     assert pending()['phase'] == 'GUEST_APPLYING'
+
+
+@pytest.mark.parametrize('image', ['rhel8.10', 'almalinux10', 'rocky9', 'centos-stream9', 'ol8.10'])
+def test_rhel_family_stages_without_guest_exec(lab, monkeypatch, capsys, image):
+    policy = m.yaml.safe_load(lab.path.read_text())
+    policy['vm']['os_variant'] = image
+    lab.path.write_text(m.yaml.safe_dump(policy))
+    monkeypatch.setattr(m, 'agent', lambda *args, **kwargs: pytest.fail('unexpected guest RPC'))
+    with pytest.raises(m.Error, match='seed update'):
+        set_ip('--no-seed-update')
+    assert set_ip('--dry-run') == 0
+    assert not m.journal_path('web01').exists()
+    assert set_ip() == 0
+    assert 'require a reboot' in capsys.readouterr().out
+    assert_converged(lab, '192.0.2.20/24', guest=False)
+    assert lab.guest['ipv4']['address'] == '192.0.2.10/24'
+
+
+def test_custom_rhel_identified_before_live_preview(lab, monkeypatch):
+    policy = m.yaml.safe_load(lab.path.read_text())
+    policy['storage'] = {'image': {'path': '/images/custom.qcow2'}}
+    lab.path.write_text(m.yaml.safe_dump(policy))
+
+    def osinfo(selector, request, deadline):
+        assert request == {'execute': 'guest-get-osinfo'}
+        return {'id': 'custom', 'id-like': 'rhel fedora'}
+
+    monkeypatch.setattr(c, 'maintenance_agent_call', osinfo)
+    monkeypatch.setattr(m, 'agent', lambda *args, **kwargs: pytest.fail('unexpected guest-exec'))
+    assert set_ip() == 0
+    assert_converged(lab, '192.0.2.20/24', guest=False)

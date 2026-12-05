@@ -2071,6 +2071,19 @@ def cloud_network_data(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {"version": 2, "ethernets": {"eth0": eth}}
 
 
+def rhel_os_id(name: str) -> bool:
+    family = r'(?:rhel|redhat|centos(?:-?stream)?|rocky(?:linux)?|almalinux|oraclelinux|ol)(?:[-_.]?[0-9].*)?'
+    return re.fullmatch(family, str(name).lower()) is not None
+
+
+def rhel_family(cfg, root=None):
+    names = [cfg.get('storage', {}).get('image', {}).get('distro'), cfg['vm'].get('os_variant')]
+    entry = root.find(f'./metadata/{LIBOSINFO_NS}libosinfo/{LIBOSINFO_NS}os') if root is not None else None
+    if entry is not None:
+        names.extend(entry.get('id', '').lower().split('/')[3:])
+    return any(rhel_os_id(name) for name in names if name)
+
+
 def make_cloud_files(cfg: Dict[str, Any], source_def_dir: Path, *, reset_ssh_port: bool = False,
                      password_hash: Optional[str] = None, new_directory: bool = False,
                      cloud_directory: Optional[Path] = None) -> Tuple[Path, Path, Path, str]:
@@ -2124,6 +2137,12 @@ def make_cloud_files(cfg: Dict[str, Any], source_def_dir: Path, *, reset_ssh_por
         "disable_root": True,
         "package_update": cfg["cloud_init"]["package_update"],
     }
+    if cfg["network"]["mode"] in ("bridge", "macvtap") and rhel_family(cfg):
+        user_cfg["write_files"] = [{
+            "path": "/etc/cloud/cloud.cfg.d/91-kvm-vm-network.cfg",
+            "permissions": "0644",
+            "content": "updates: {network: {when: [boot-new-instance, boot]}}\n",
+        }]
     if cfg["cloud_init"].get("console_password"):
         user_cfg["users"][0]["hashed_passwd"] = password_hash
         runcmd.append(["sh", "-c",

@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -140,6 +141,21 @@ def target(name):
     if cfg['network']['mode'] not in ('bridge', 'macvtap'):
         raise Error('Only Bridge/Macvtap VMs are supported; use kvm-vm-nat-ip for NAT')
     return path, cfg
+
+
+def reboot_only_guest(cfg, root, selector, *, inspect_custom):
+    if core.rhel_family(cfg, root):
+        return True
+    image = cfg.get('storage', {}).get('image', {})
+    if inspect_custom and (image.get('path') or image.get('url')) and not image.get('distro'):
+        try:
+            info = core.maintenance_agent_call(selector, {'execute': 'guest-get-osinfo'}, time.monotonic() + 12)
+        except Error as exc:
+            raise Error('Cannot identify the custom guest OS. Use --config-only to stage its seed.') from exc
+        if not info.get('id'):
+            raise Error('Guest OS ID unavailable. Use --config-only to stage its seed.')
+        return any(core.rhel_os_id(value) for value in [info['id'], *str(info.get('id-like', '')).split()])
+    return False
 
 
 def agent(name, mac, changes=None, apply=False, *, token=None, fence=False):
@@ -552,6 +568,11 @@ def recover_ip_operation(args):
             or fingerprint(core.load_state(name)) != record['state_fingerprint']
             or ip_policy(cfg) not in (record['old'], record['new'])):
         raise Error('VM identity, policy or ownership changed; manual recovery required')
+    if reboot_only_guest(cfg, roots[0], domain_uuid, inspect_custom=running and not record['config_only']):
+        if not record['config_only']:
+            raise Error('Pending legacy live RHEL-family operation requires manual recovery and fencing')
+        if record['seed_update']:
+            print('Recovered RHEL-family IP changes require a reboot.')
     print('Recovery converges to the ' + ('requested' if args.resume else 'previous saved') + ' IP policy; not an exact guest configuration rollback.')
     if not args.yes and (not sys.stdin.isatty() or input(f'Recover IP policy of {name}? [y/N] ').strip().lower() not in ('y', 'yes')):
         raise Error('Recovery requires confirmation (--yes)')
@@ -600,9 +621,13 @@ def change(args):
     if state not in ('running', 'shut off'):
         raise Error(f'Unsupported domain state: {state}')
     running = state == 'running'
-    if not running and not args.config_only:
-        raise Error('Guest must be running, or use --config-only')
     selector, roots = identity(name, cfg, running)
+    deferred = reboot_only_guest(cfg, roots[0], selector, inspect_custom=running and not args.config_only)
+    if deferred and args.no_seed_update and not args.config_only:
+        raise Error('RHEL-family reboot-only IP changes require a seed update')
+    config_only = args.config_only or deferred
+    if not running and not config_only:
+        raise Error('Guest must be running, or use --config-only')
     if cfg['vm'].get('uuid'):
         policy = core.read_provisioning(name)
         policy['network'] = {k: desired['network'][k] for k in ('ipv4', 'ipv6')}
@@ -618,15 +643,17 @@ def change(args):
             family_update(section, f, None, None, None)
     core.check_local_ip_conflicts(desired)
     seed_info = None if args.no_seed_update else prepare_seed(name, desired, roots)
-    if not args.config_only:
+    if not config_only:
         preview = agent(selector, cfg['network']['mac'], changes)
         print('Guest backend:', preview['backend'])
         print('Observed addresses:', ', '.join(preview['addresses']) or '(none)')
         print('Warning: applying network settings may interrupt connections, including the other IP family.')
     for key, value in changes.items():
         print(f'{key}: {cfg["network"].get(key)} -> {value}')
-    print('Guest:', 'not directly modified' if args.config_only else 'update persistent configuration and verify runtime')
-    if args.config_only and seed_info:
+    print('Guest:', 'not directly modified' if config_only else 'update persistent configuration and verify runtime')
+    if deferred and seed_info:
+        print('RHEL-family IP changes require a reboot. Existing guests must enable the cloud-init network boot event first (see docs/guest-ip.md).')
+    elif config_only and seed_info:
         print('Warning: cloud-init may consume the new seed on a future boot; guest changes are not verified.')
     print('Seed:', 'unchanged' if not seed_info else 'rebuild, preserve instance ID' + (' and exchange live CD-ROM' if running else ''))
     if args.dry_run:
@@ -643,7 +670,7 @@ def change(args):
               'policy_path': str(path), 'config_fingerprint': non_ip_fingerprint(cfg),
               'state_fingerprint': fingerprint(core.load_state(name)),
               'old': ip_policy(cfg), 'new': ip_policy(desired), 'families': sorted(changes),
-              'config_only': args.config_only, 'seed_update': bool(seed_info),
+              'config_only': config_only, 'seed_update': bool(seed_info),
               'seed_inputs': seed_inputs(seed_info)}
     journal_write(name, record, create=True)
     stage = prepare_operation_stage(name, seed_info, desired, record)
@@ -708,6 +735,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import time
 import uuid
 

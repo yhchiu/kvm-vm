@@ -24,6 +24,16 @@ sudo kvm-vm-ip set web01 --ipv4 192.0.2.20/24 --config-only --no-seed-update
 Gateway。`--ip`、`--gateway`、`--dns`、`--dhcp` 是 IPv4 簡寫。`dhcp` 清除該
 協定的靜態設定；原有 `disabled` 並不等同於停用核心 IPv6 stack。
 
+## RHEL 系列的 Bridge 與 Macvtap VM
+
+執行 `set` 會更新受管 seed 並提示重新開機，執行中的 IP 維持原值。新建且已指定 RHEL 系列映像的 VM 會在每次開機時由 cloud-init 讀取受管網路設定。自訂映像請指定對應的 `vm.os_variant`。需要長期保存的網路變更應寫入受管設定。
+
+既有 VM 請先在客體內以 root 將下列設定加入 `/etc/cloud/cloud.cfg.d/91-kvm-vm-network.cfg`。若已有自訂 cloud-init 更新規則，請一併保留。這項準備只需做一次。接著重新開機，在主機執行 `kvm-vm-ip check NAME` 核對實際位址。未啟用此開機事件的受測映像，重開後仍使用舊 IP。
+
+```yaml
+updates: {network: {when: [boot-new-instance, boot]}}
+```
+
 ## 行為與限制
 
 - 預設需運行中的 Guest、可用 QGA guest-exec、Python 3、iproute2、timeout/flock。
@@ -41,7 +51,7 @@ Gateway。`--ip`、`--gateway`、`--dns`、`--dhcp` 是 IPv4 簡寫。`dhcp` 清
   method 可能影響 RA 行為。驗證只確認位址及明確指定的預設路由存在，不證明 DHCP
   租約來源、DNS 解析、外部可達性或所有舊 Runtime IP 都已消失。
 - `--config-only` 不直接修改 Guest，但預設仍重建 Seed，日後 Cloud-init 可能使用
-  新設定。搭配 `--no-seed-update` 才是純 YAML 更新。關機 VM 必須使用
+  新設定。搭配 `--no-seed-update` 才是純 YAML 更新。其他系列的關機 VM 必須使用
   `--config-only`。略過 Seed 更新可能使 Cloud-init 重新執行時讀到舊 IP。
 - Seed 僅重建 `network-config` 與 `seed.img`，保留 `user-data`、`meta-data`、
   Instance ID 及原路徑。運行中以 `virsh change-media --live` 退出及插入唯讀
@@ -114,7 +124,6 @@ Guest 寫入復原需要 VM 運行及 QGA 可用。復原透過原本的 Guest M
 
 Phase 9.4 使用的 AlmaLinux 9 與 Rocky Linux 9 映像，預設 QGA RPC 清單未開放
 `guest-exec` 及 `guest-exec-status`。開放後可以啟動客體腳本，但 SELinux 在
-Enforcing 模式下仍拒絕客體代理程式執行網路檢查命令。這兩個映像的
-NetworkManager 即時修改尚未通過驗收。兩者均通過 config-only 更新，執行中的位址維持原值。
+Enforcing 模式下仍拒絕客體代理程式執行網路檢查命令。這兩個映像採用重開機套用流程。兩者均通過 config-only 更新，執行中的位址維持原值。
 
 在 x86_64 AlmaLinux 與 Rocky Linux 8.10、10.3 的 GenericCloud 映像上，從 QGA 直接執行唯讀的 `ip` 查詢，四台均遭 SELinux 拒絕。兩台 10.3 的產品預覽亦出現相同錯誤。8.10 還有 Python 相容性限制：客體腳本使用 Python 3.6 不支援的 subprocess 參數；受測 Rocky 8.10 原始映像也缺少 `python3` 指令。

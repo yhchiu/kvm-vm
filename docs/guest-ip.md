@@ -7,6 +7,16 @@ with `sudo sh ./install.sh`. For nonstandard executable locations, set
 `KVM_VM_CORE` to the absolute path of the trusted, matching kvm-vm executable
 (an administrator-controlled setting). `IP_DEST` overrides the install location.
 
+## RHEL-family bridge and Macvtap guests
+
+`set` stages the new address in the managed seed and prints a reboot notice. New managed guests with a declared RHEL-family image enable cloud-init network updates at boot. For custom images, set the matching `vm.os_variant`. Cloud-init will render the managed NIC configuration at each boot, so put persistent network changes in the managed definition.
+
+On an existing guest, configure the boot event once as root before restarting. Add the following to `/etc/cloud/cloud.cfg.d/91-kvm-vm-network.cfg`, reconciling any site-specific cloud-init update policy. Then reboot and run `kvm-vm-ip check NAME` on the host. Without the boot event, the tested images kept their previous IP after reboot.
+
+```yaml
+updates: {network: {when: [boot-new-instance, boot]}}
+```
+
 ## Usage
 
 ```sh
@@ -60,7 +70,7 @@ an IP family, multi-address management or changing RA policy explicitly.
   external reachability or absence of every additional runtime address.
 - `--config-only` does not directly edit the guest, but still updates the seed
   by default. Cloud-init may consume the changed seed on a later boot. Combine
-  with `--no-seed-update` for a YAML-only change. A shut-off VM requires
+  with `--no-seed-update` for a YAML-only change. Other shut-off VMs require
   `--config-only`. With `--no-seed-update`, the old seed may be used on a later
   cloud-init rerun. Reinstall uses the current saved YAML.
 - Seed rebuilding only regenerates `network-config` and `seed.img`, keeping
@@ -252,7 +262,6 @@ On the AlmaLinux 9 and Rocky Linux 9 catalog images tested for Phase 9.4,
 the default QGA RPC filter excluded `guest-exec` and `guest-exec-status`.
 Enabling those RPCs allowed the guest script to start. With SELinux enforcing,
 the agent domain still lacked permission to execute the network inspection
-command. Live NetworkManager changes on those images have an open acceptance
-gate. Config-only updates passed and left the running addresses intact.
+command. The supported workflow on those images is reboot-only. Config-only updates passed and left the running addresses intact.
 
 The x86_64 AlmaLinux and Rocky Linux 8.10 and 10.3 GenericCloud images showed the same SELinux denial when QGA directly invoked the read-only `ip` query. Both 10.3 product previews reached the denial. On 8.10, the guest script also uses a subprocess argument unsupported by Python 3.6. The tested Rocky 8.10 image initially lacked the `python3` command.
