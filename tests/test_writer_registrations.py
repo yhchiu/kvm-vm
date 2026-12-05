@@ -12,9 +12,11 @@ spec.loader.exec_module(reg)
 HOST = "2f3c4e13-46e4-44ce-ae61-2886cb3ba8cc"
 
 
-def test_handoff_cannot_reassign_an_existing_credential(tmp_path):
+@pytest.mark.parametrize("mode", [0o600, 0o640])
+def test_handoff_cannot_reassign_an_existing_credential(tmp_path, mode):
     path = tmp_path / "registry"
-    path.touch(mode=0o640)
+    path.touch(mode=0o600)
+    path.chmod(mode)
     records, hashes = reg.read(path)
     reg.stage(records, "first", HOST, "customer-a", 18429, 18428)
     reg.stage(records, "second", HOST, "customer-b", 28429, 28428)
@@ -32,7 +34,7 @@ def test_handoff_cannot_reassign_an_existing_credential(tmp_path):
     assert hashes == {"first": "old-verifier"}
     reg.change(records, hashes, "rotate", "first", lambda _: "rotated")
     reg.write(path, records, hashes)
-    assert path.stat().st_mode & 0o777 == 0o640
+    assert path.stat().st_mode & 0o777 == mode
     records, hashes = reg.read(path)
     assert hashes == {"first": "rotated"}
     reg.change(records, hashes, "revoke", "first", unavailable)
