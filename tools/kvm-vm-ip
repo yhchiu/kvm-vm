@@ -295,7 +295,23 @@ def install_seed(name, directory, target_dev, stage, running, *, allow_empty=Fal
 
 def observe(name, cfg):
     try:
-        result = agent(cfg['vm'].get('uuid', name), cfg['network']['mac']) if core.domain_state(name) == 'running' else None
+        result = None
+        if core.domain_state(name) == 'running':
+            selector = cfg['vm'].get('uuid', name)
+            mac = cfg['network']['mac'].lower()
+            if reboot_only_guest(cfg, xml(selector, True), selector, inspect_custom=True):
+                output = core.run(['virsh', '-c', core.LIBVIRT_URI, 'domifaddr', selector,
+                                   '--source', 'agent', '--full'], capture=True, timeout=12).stdout
+                addresses = []
+                for line in output.splitlines():
+                    fields = line.split()
+                    if len(fields) == 4 and fields[1].lower() == mac and fields[2] in ('ipv4', 'ipv6'):
+                        address = ipaddress.ip_interface(fields[3])
+                        if not (address.ip.is_link_local or address.ip.is_loopback or address.ip.is_unspecified or address.ip.is_multicast):
+                            addresses.append(str(address))
+                        result = {'addresses': addresses}
+            else:
+                result = agent(selector, mac)
     except (Error, OSError, ValueError, subprocess.SubprocessError):
         result = None
     rows = {}

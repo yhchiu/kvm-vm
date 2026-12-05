@@ -449,3 +449,18 @@ def test_custom_rhel_identified_before_live_preview(lab, monkeypatch):
     monkeypatch.setattr(m, 'agent', lambda *args, **kwargs: pytest.fail('unexpected guest-exec'))
     assert set_ip() == 0
     assert_converged(lab, '192.0.2.20/24', guest=False)
+
+
+def test_rhel_check_reads_addresses_for_bound_mac(lab, monkeypatch):
+    policy = m.yaml.safe_load(lab.path.read_text())
+    policy['vm']['os_variant'] = 'rhel9'
+    mac = policy['network']['mac']
+    def query(cmd, **kw):
+        assert cmd[3:] == ['domifaddr', 'web01', '--source', 'agent', '--full']
+        return SimpleNamespace(stdout=f'eth1 52:54:00:00:00:02 ipv4 192.0.2.99/24\n'
+                                      f'eth0 {mac} ipv4 192.0.2.10/24\neth0 {mac} ipv6 fe80::1/64\n')
+    monkeypatch.setattr(c, 'run', query)
+    status = m.observe('web01', policy)
+    assert status['ipv4']['status'] == 'MATCH'
+    assert status['ipv4']['observed'] == ['192.0.2.10/24']
+    assert status['ipv6']['observed'] == []
