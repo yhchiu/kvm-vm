@@ -141,6 +141,10 @@ host-side maintenance command. After inspecting the VM/storage and retaining
 all recovery artifacts, remove only that stale lock's `owner` file and empty
 lock directory, then use `recover`. Do not remove a live lock or the pending
 journal to bypass safety checks. Read-only drift can be used before lock removal.
+With multiple pending journals, inspect each named VM. Both resume and rollback
+refuse until all address claims have been reconciled. Preserve the journals,
+compare old and requested addresses across the affected VMs, and verify each
+guest, policy and seed before clearing any record under the lifecycle lock.
 For host-side recovery of a detached media file or corrupted journal, use the
 console, verified UUID, original guest backups and recorded files to reconcile
 all three layers manually. Do not blindly apply the saved phase. If automatic

@@ -97,6 +97,8 @@ Guest 寫入復原需要 VM 運行及 QGA 可用。復原透過原本的 Guest M
 才在 Lifecycle Lock 保護下將 Journal 與相關暫存封存至私有目錄並清除 active journal。
 不提供 force-clear 指令。
 
+若同時有多筆 pending journal，可逐台查閱。此時指定任一台 VM 執行 resume 或 rollback 都會被拒絕。保留所有紀錄，跨 VM 核對舊位址及新位址的歸屬，逐台確認客體、政策與 seed，再依上述人工復原程序處理。
+
 本功能不新增常駐服務、資料庫或自動重開機。外部 virsh、Host Bridge 工具、Backup 程式及 Guest
 修改不受此 Lock 保護，請由管理員協調，避免在 Pending 期間備份磁碟／管理資料。
 詳見 [Phase 9.4 驗收清單](../tests/V3_PHASE_9_4_VALIDATION.md)。
