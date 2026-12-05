@@ -1,4 +1,6 @@
-# Release notes — v3.0.0 is not released
+# Phase 9 release notes — v3.0.0 is not released
+
+This is the Phase 9 record. For the subsequent recovery branch and cutover decision, see the [Phase 9.4 acceptance report](../../../tests/evidence/v3-final/README.md).
 
 The production branch remains `feat/libvirt-native-management`.
 `NATIVE_CUTOVER_ENABLED` is false. `VERSION` is still `2.1.0`.

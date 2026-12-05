@@ -241,3 +241,12 @@ and media operations. Existing Seed behavior and single-NIC writer restrictions
 remain. Legacy state v1 still uses its effective definition. Native writes remain
 gated; do not activate staged migration records. `--config-only` and
 `--no-seed-update` retain their original semantics. No new dependency or daemon.
+
+### Enterprise Linux 9 guest agent permissions
+
+On the AlmaLinux 9 and Rocky Linux 9 catalog images tested for Phase 9.4,
+the default QGA RPC filter excluded `guest-exec` and `guest-exec-status`.
+Enabling those RPCs allowed the guest script to start. With SELinux enforcing,
+the agent domain still lacked permission to execute the network inspection
+command. Live NetworkManager changes on those images have an open acceptance
+gate. Config-only updates passed and left the running addresses intact.

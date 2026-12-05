@@ -1,0 +1,90 @@
+# Phase 9.4 release acceptance
+
+**Release decision: preview.** Keep the production native cutover gate off.
+Live guest writes failed on the two Enterprise Linux 9 images. Inbound IPv6
+remained unverified on the isolated Macvtap link. Several failure and upgrade
+cases also lack independent real-host evidence.
+
+## Revisions and regression counts
+
+The branch is `feat/guest-ip-recovery`. Intake was
+`f7ed5c3b8686ed3a94d809029550fc2adff3d3c9`. The tested production revision
+was `033ef80c92d2e960851919e87e19af2831189d53`. The lab-only native worktree
+was `0dc5629e0dc8b5d0c0541867f368ee8b69992854`. The delivery receipt next to
+the ZIP identifies the final documentation commit, tree and patch verification.
+
+| Remote offline suite | Passed | Skipped | Deselected | Duration |
+| --- | ---: | ---: | ---: | ---: |
+| v2.1.0 | 1145 | 1 | 31 | 63.04 s |
+| Intake | 1330 | 1 | 31 | 103.61 s |
+| Candidate, gate off | 1340 | 1 | 31 | 62.75 s |
+| Candidate, lab gate on | 1340 | 1 | 31 | 66.51 s |
+
+These are independent runs of `python3 -m pytest -q -m "not e2e"`. The opt-in
+live bridge check was skipped and E2E cases were deselected. The two candidate
+runs used umask 077. The historical three failures from a time-limited run
+could not be individually attributed from the surviving records.
+
+## Real-host results
+
+The remote host ran Debian 13, kernel 6.12.118, libvirt 11.3, QEMU 10.0 and
+virtnbdbackup 2.28. Traffic used private libvirt networks. The Macvtap guest
+ran in nested KVM with two separate virtual PCI Ethernet interfaces. Central
+monitoring ran on its own five-VM Ubuntu 24.04 lab. The Debian 13 guest
+image SHA256 was `c0f41265017c18124897401ccdd335dd4e1a0c262092384d5e6723855acb7446`.
+See `guest-images.sha256` for the other four catalog images.
+
+| Gate | Result | Observations and evidence records |
+| --- | --- | --- |
+| IP journal and recovery | Real-host verified for the exercised boundaries | Legacy and native writers were interrupted before and after dispatch, after guest apply, after saving policy, after eject/insert and before cleanup. Rechecked the guest and journal following recovery. See `run2-*`, `media-*`, `native-ip/` and `disk-before-dispatch/`. |
+| Delayed QGA and stale lock | Real-host verified for replay and lock contention | An after-dispatch kill left a stale host lock. The guest lock refused concurrent recovery. After rollback, replay of the old request failed the guest token check. The marker was mode 0600. Retention of markers and backups requires operational planning. |
+| Repeat interruption | Real-host verified with a transient observation | Interrupted resume, rebooted the guest, then retried rollback. IPv4 matched immediately. IPv6 was absent at the first check and matched on the later independent check. The guest reboot and recovery ordering was not timed against a guest boot ID in this run. See `recovery-again/`. |
+| Pending writer guard | Partial real-host coverage | Create, clone, reinstall, delete, snapshot operations, migration prepare, native backup capture, IP set and actual NAT/forward writes refused. Status remained readable. No complete real-host race matrix for all restore writers or competing allocations. |
+| Seed and provisioning | Real-host verified for selected cases | Guest-visible ISO contents checked. One real post-eject failure reproduced and recovered using the original journal. Immutable provisioning induced a write error. A full 1 MiB tmpfs in a private mount namespace produced real ENOSPC during config-only/no-seed publication. The original policy digest survived and rollback succeeded after space was freed. In a separate live case the agent was stopped inside the guest. Recovery refused, preserved the journal byte-for-byte and succeeded after the agent restarted. See `enospc/` and `agent-offline/`. A second publication with over 12 KiB of policy data and 4 KiB available failed safely with the prior digest intact. The exact kernel write return length was not traced. Independent virsh/QGA timeout cases remain open. |
+| Debian 12, Debian 13, Ubuntu 24.04 | Real-host verified for selected netplan paths | IPv4/IPv6 addressing, seed and recovery observed. Debian 12 and Ubuntu exercised dual-stack static/DHCP transitions and post-reboot checks. Multipath gateway verification required a code fix. Full backend-by-family RA, DNS, DAD and drift matrix remains open. |
+| AlmaLinux 9 and Rocky Linux 9 | Failed live, passed config-only | The default QGA RPC filter blocked execution. After enabling both execution RPCs, enforcing SELinux denied the network inspection command. Original QGA configuration and boolean settings were restored on both guests. |
+| Macvtap | Partial, inbound IPv6 failed | IPv4 traffic worked in both directions. Guest IPv6 reached its neighbor, but the external neighbor could not reach the guest static address. Captured neighbor solicitations. Parent change, guest recovery, reinstall and deletion exercised. See `macvtap-evidence/`. |
+| Upgrade from v2.1.0 | Real-host verified for bridge, NAT and Macvtap | Created guests using the old CLI. Gate-off installation preserved legacy state/definition. Single and batch migration exercised mixed READY/ACTIVE guests. Compared persistent XML and seed across activation. Macvtap migrated in nested KVM. A separate mount namespace over real v2.1.0 NAT records reproduced a stale candidate and killed activation immediately after publishing provisioning. State v1 remained byte-identical. Retry refused both the stale lock and the inactive policy. Archiving each verified artifact in turn allowed activation. See `migration-failure/`. |
+| Earlier or irregular installations | Incomplete | No verified blanket support for pre-v2.1 installations, missing artifacts or every manually changed XML configuration. The full migration crash, drift and rollback matrix remains open. See the bilingual upgrade runbook. |
+| Reinstall | Real-host verified for two cases | Debian 13 to Ubuntu 24.04 preserved domain identity, hardware and the data-disk marker. Same-OS Macvtap reinstall retained its dual-stack policy. |
+| Backup and restore | Real-host verified for selected points | Created a legacy full backup and a native full plus two incremental points. Restored the full and native point 1 to a separate nested host. Boot and marker checks passed. Restored legacy guest subsequently migrated. |
+| Isolated lifecycle E2E | 17 passed in 1174.28 s | Ran the snapshot, password-reset and recovery E2E modules on Debian 13 with dedicated management paths. See `isolated-lifecycle-e2e.log`. |
+| Native clone and snapshot | Real-host verified after retry | Shut off the Ubuntu source, cloned it, checked the distinct UUID and booted both guests. The first rollback stopped during the final overlay reference scan when another lab removed an unrelated domain. After verifying the base disk and absent metadata, the documented cleanup completed and the guest returned the original marker. A fresh rollback and delete preserved the expected pre-snapshot and post-snapshot markers respectively. See `native-lifecycle/`. |
+| Host reboot with pending journal | Real-host verified | Physical host boot ID changed. Journal bytes survived, the guest autostarted, resume completed and the seed stayed attached. See `pending-reboot/`. |
+| Normal physical reboot | Real-host verified for forwarding and autostart | The boot ID changed. Both test VMs autostarted with the same UUIDs and seed hashes. The independent peer received an SSH banner through TCP forwarding and its expected UDP reply before and after reboot. The reserved IP matched the live lease. Both hooks and firewall chain order were healthy after boot. The monitoring lab had autostart disabled. After starting its original networks and guests, both registered writer identity digests matched their pre-reboot values. See `reboot-network/`. |
+| Monitoring | Real-host verified on Ubuntu lab | All nine integration scenarios passed. Tenant handoff replayed seven records for A, observed four samples for B, rejected the revoked credential with HTTP 401 and preserved A history. The initial Debian 13 monitoring lab did not boot successfully. |
+| Full drift and fault matrices | Incomplete | In an isolated state copy for a live native guest, the drift exit codes were 0 with a clean state, 1 for a damaged journal, 0 after removal of the fixture and 3 for strict mode with the guest query disabled. The damaged input canary was absent from the output. Broad offline coverage and selected real cases do not verify every concurrent change, dependency, external writer, process crash or live fault in the acceptance specification. |
+
+## Open release conditions
+
+| Category | Evidence still needed before cutover |
+| --- | --- |
+| Security and reliability | Bound outstanding agent/virsh calls and exercise their timeouts through recovery. Validate delayed backend activity for each supported backend. Complete fault coverage for simultaneous allocations, multiple pending operations and external writers. |
+| Compatibility | Exercise the remaining legacy artifact, hardware drift, migration interruption and downgrade cases against recoverable real installations. |
+| Networking | Demonstrate supported live EL9 updates under the intended guest security policy. Establish bidirectional IPv6 on the Macvtap link and finish the per-backend matrix. |
+| Regression | Complete outstanding drift and unsupported-topology cases with explicit outcomes. Keep current failures and lab limitations visible until their specific cases pass. |
+
+## Fixes and evidence
+
+The [independent review](independent-review/findings.md) identifies journal
+validation, empty media, disk binding and restore serialization issues. Later
+real-host work fixed packaging of the monitoring panel template (`32e7f76`)
+and IPv6 multipath gateway verification (`85a25f5`). The registry test now sets
+its intended permissions explicitly (`033ef80`).
+
+### Repeating the checks
+
+Use the production and lab-only worktrees separately. Run the offline suites
+from each worktree. The injector at `tests/acceptance/interrupt_guest_ip.py`
+accepts a boundary, a signal, a dedicated guest name and IP set options. After
+each interruption record the journal, actual guest state, both XML views and
+the mounted seed before choosing resume or rollback. The archive contains
+the backend, clone/snapshot, space-exhaustion, migration-interruption and
+packet-check scripts used in this lab. Addresses and identifiers in those
+copies have been redacted.
+
+The separate evidence archive contains redacted excerpts, selected XML fields,
+guest observations, injection results and regression summaries. Its
+`index.json` records both the raw source digest and the distributed excerpt
+digest. Retain the failed attempts when interpreting subsequent passes.
+The shipping cutover switch stays disabled and there is no v3.0.0 tag.

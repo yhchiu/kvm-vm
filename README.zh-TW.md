@@ -164,7 +164,7 @@ Prometheus metrics endpoint、systemd、PromQL 與安全設定請見 [Prometheus
 | 查詢 Snapshot、Backup 等術語 | [Glossary](GLOSSARY.md)（英文） |
 | 了解設計背後的理由 | [架構決策紀錄](docs/adr/)（英文） |
 
-未完成的 Guest IP 更新需要明確復原（`kvm-vm-ip recover NAME --resume` 或 `--rollback`），才可繼續受管生命週期／IP／NAT IP／Forward 寫入。請參考 [Guest IP 復原 Runbook](docs/guest-ip.zh-TW.md#失敗復原)。Phase 9.4 為待實機驗收的離線開發版本。
+未完成的 Guest IP 更新需要明確復原（`kvm-vm-ip recover NAME --resume` 或 `--rollback`），才可繼續受管生命週期／IP／NAT IP／Forward 寫入。請參考 [Guest IP 復原 Runbook](docs/guest-ip.zh-TW.md#失敗復原)。Phase 9.4 目前為預覽版。實機結果與尚未通過的發布條件見[驗收報告](tests/evidence/v3-final/README.md)。
 
 ## 安全規則
 

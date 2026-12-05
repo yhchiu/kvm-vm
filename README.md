@@ -187,7 +187,7 @@ For running managed VMs, use `sudo kvm-vm maintenance apply web01 --profile bala
 | Look up a term such as Snapshot or Backup | [Glossary](GLOSSARY.md) |
 | Read why it is designed this way | [Architecture decisions](docs/adr/) |
 
-Pending Guest IP changes now require explicit recovery (`kvm-vm-ip recover NAME --resume` or `--rollback`) before managed lifecycle/IP/NAT/Forward writes can continue. See the [Guest IP recovery runbook](docs/guest-ip.md#failure-handling). Phase 9.4 remains an offline development change awaiting real-host acceptance.
+Pending Guest IP changes now require explicit recovery (`kvm-vm-ip recover NAME --resume` or `--rollback`) before managed lifecycle/IP/NAT/Forward writes can continue. See the [Guest IP recovery runbook](docs/guest-ip.md#failure-handling). Phase 9.4 is a preview. The [real-host acceptance report](tests/evidence/v3-final/README.md) lists the results and open release gates.
 
 ## Safety rules
 

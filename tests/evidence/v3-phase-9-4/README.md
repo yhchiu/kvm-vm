@@ -1,5 +1,7 @@
 # Offline evidence index
 
+This directory records the earlier offline phase. The subsequent [remote-host acceptance report](../v3-final/README.md) includes the complete regression runs and release decision.
+
 All runs were local Linux/Python tests. `/dev/kvm`, `virsh`, and `qemu-img` were
 unavailable. QGA/virsh/seed generator calls are mocked in the new recovery tests.
 The SIGTERM and SIGKILL tests actually terminate a separate host-side Python
