@@ -17,12 +17,14 @@ restored. Preserve custom directory settings when installing the new tools.
 Migration requires a trusted effective definition and matching managed state
 version 1, a unique primary MAC in the domain, the canonical disk and seed, and
 the recorded instance ID. These records exist in the initial tracked revision
-and the v2.0.0 and v2.1.0 tags. Check the records of each actual VM. Custom
+and the v2.0.0 and v2.1.0 tags. A guest created with the v2.0.0 CLI retained its persistent XML and seed through migration and repeated activation, then booted successfully. Check the records of each actual VM. Custom
 locations must agree with the configured directories. A template by itself
 cannot establish ownership. Inventory by domain as well as by state because
 `--all` enumerates state files. Use `status NAME` for a domain missing from the
 managed inventory. Retrieve missing records from a verified backup or continue
 managing that domain directly through libvirt until ownership is established.
+
+A guest built by the initial 1.0.0 CLI also completed live migration with its boot ID and SSH access intact. Verify the original guest login before migration. On the Ubuntu 24.04 image, the historical cloud-init configuration failed to create a user named `admin` because that group already existed.
 
 ## Inspect and stage
 

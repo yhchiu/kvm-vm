@@ -193,3 +193,15 @@ kvm-vm 會向 libvirt 查詢三種來源的位址：QEMU guest agent、libvirt �
 - NAT VM 會出現在 libvirt 的 DHCP 租約中。
 - 橋接與 Macvtap VM 通常由 libvirt 不知道的 DHCP 伺服器取得位址，這時要靠 guest agent 回報，需要 `cloud_init.qemu_guest_agent: true`（預設值）。
 - Guest agent 在首次開機時安裝。請等 cloud-init 完成後再依賴 `list --ips`。
+
+### virtio Macvtap 的 IPv6 鄰居探索
+
+Phase 9.4 實驗中，peer 的鄰居快取已有紀錄時可連上靜態 IPv6 位址，清除該紀錄後即無法連線。
+可用宿主機的 `ip maddr show dev MACVTAP_DEVICE` 檢查是否已加入客體位址所需的
+solicited-node multicast 群組，再由獨立 peer 使用空的鄰居快取重測。
+
+若網路管理員信任客體調整接收過濾器，可在持久 libvirt XML 的
+`<interface type='direct'>` 加上 `trustGuestRxFilters='yes'`，網卡模型使用
+`virtio`。實驗中完整關機再啟動後，宿主機取得所需群組，peer 成功完成鄰居探索並透過
+IPv6 SSH 登入。這個選項也會傳遞客體的 MAC、單播過濾器與 VLAN 設定變更，須依該網路
+允許客體持有的權限決定是否使用。[libvirt 直接連接網卡說明](https://libvirt.org/formatdomain.html#direct-attachment-to-physical-interface)。

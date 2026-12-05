@@ -6,7 +6,9 @@
 
 用 `virsh list --all` 盤點執行中及關機的 VM。保存 persistent XML、執行中 VM 的 live XML、裝置、snapshot、backing chain、checkpoint、客體身分、IP、路由與服務狀態。以關機或支援的一致性備份方式保存同一復原點的磁碟、cloud-init 目錄、state、effective YAML、範本與宿主機設定。私下保管備份並實際驗證還原。安裝新版時沿用自訂路徑。
 
-可自動遷移的 VM 需要可信的 effective YAML、相符的受管 State v1、可唯一辨識的主要 NIC MAC、符合受管路徑的系統磁碟與 seed，以及相符的 instance ID。最早的受版本控制修訂、v2.0.0 與 v2.1.0 均有這些資料格式；仍應逐台核對現況。單一範本不足以證明所有權。`--all` 依 state 檔案列舉，須和 libvirt 清單比對。個別缺少 state 的 VM 可用 `status NAME` 診斷，從已驗證備份取回紀錄，或在所有權未釐清前繼續用 libvirt 管理。
+可自動遷移的 VM 需要可信的 effective YAML、相符的受管 State v1、可唯一辨識的主要 NIC MAC、符合受管路徑的系統磁碟與 seed，以及相符的 instance ID。最早的受版本控制修訂、v2.0.0 與 v2.1.0 均有這些資料格式；本次用 v2.0.0 CLI 建立的 VM 經遷移及重複啟用後，持久 XML、seed 均相符，客體成功開機。仍應逐台核對現況。單一範本不足以證明所有權。`--all` 依 state 檔案列舉，須和 libvirt 清單比對。個別缺少 state 的 VM 可用 `status NAME` 診斷，從已驗證備份取回紀錄，或在所有權未釐清前繼續用 libvirt 管理。
+
+最早的 1.0.0 CLI 建立的 VM 也已完成執行中遷移，boot ID 及 SSH 連線核對成功。遷移前應實際登入客體。在 Ubuntu 24.04 映像上，若指定的使用者名稱為 `admin`，舊版 cloud-init 設定會因同名群組已存在而無法建立使用者。
 
 ## 檢查與準備
 

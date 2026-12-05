@@ -1,6 +1,6 @@
 # Macvtap support evaluation
 
-Status: accepted design; implementation and real-host acceptance are pending.
+This document records the original design evaluation. The subsequent [real-host acceptance report](../tests/evidence/v3-final/README.md) covers the implemented paths, including IPv6 neighbor discovery.
 The decision records are [ADR 0002](adr/0002-macvtap-attachment-boundary.md) for
 network attachment and [ADR 0003](adr/0003-explicit-console-password-authentication.md)
 for optional console authentication. This document holds supporting research,

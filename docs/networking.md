@@ -308,3 +308,19 @@ libvirt DHCP leases, and the host's ARP table. This is slower than a plain `list
   which needs `cloud_init.qemu_guest_agent: true` (the default).
 - The guest agent is installed at first boot. Wait until cloud-init has finished
   before relying on `list --ips`.
+
+### IPv6 neighbor discovery on a virtio Macvtap NIC
+
+On the Phase 9.4 lab host, a static IPv6 address worked while the peer had a
+neighbor entry, then became unreachable when the entry expired or was cleared.
+On the hypervisor, compare the guest's solicited-node multicast membership
+with `ip maddr show dev MACVTAP_DEVICE`. Repeat the connectivity check from an
+independent peer with an empty neighbor entry.
+
+On an isolated network where the administrator trusts the guest to change
+its receive filters, setting `trustGuestRxFilters='yes'` on the persistent
+libvirt `<interface type='direct'>` with model `virtio` propagated the
+missing multicast membership after a full shutdown and start. The peer then
+resolved the guest and connected over IPv6. This setting also propagates
+guest MAC, unicast filter and VLAN changes. Review those permissions before
+selecting it for a network. [Libvirt direct interface reference](https://libvirt.org/formatdomain.html#direct-attachment-to-physical-interface).
