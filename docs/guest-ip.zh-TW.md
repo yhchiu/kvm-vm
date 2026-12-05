@@ -110,9 +110,11 @@ Guest 寫入復原需要 VM 運行及 QGA 可用。復原透過原本的 Guest M
 
 新版 State v2 讀取受管 Persistent NIC 與 Provisioning，只更新 IPv4／IPv6 策略欄位，以已驗證 UUID 執行 Guest 與換片操作。Seed 行為及單 NIC 寫入限制保持不變。State v1 仍讀寫有效 YAML。新版寫入受切換閘門保護，不可手動啟用遷移候選資料。`--config-only`、`--no-seed-update` 語意不變，不新增依賴或常駐服務。
 
-### Enterprise Linux 9 客體代理程式權限
+### Enterprise Linux 客體代理程式權限
 
 Phase 9.4 使用的 AlmaLinux 9 與 Rocky Linux 9 映像，預設 QGA RPC 清單未開放
 `guest-exec` 及 `guest-exec-status`。開放後可以啟動客體腳本，但 SELinux 在
 Enforcing 模式下仍拒絕客體代理程式執行網路檢查命令。這兩個映像的
 NetworkManager 即時修改尚未通過驗收。兩者均通過 config-only 更新，執行中的位址維持原值。
+
+在 x86_64 AlmaLinux 與 Rocky Linux 8.10、10.3 的 GenericCloud 映像上，從 QGA 直接執行唯讀的 `ip` 查詢，四台均遭 SELinux 拒絕。兩台 10.3 的產品預覽亦出現相同錯誤。8.10 還有 Python 相容性限制：客體腳本使用 Python 3.6 不支援的 subprocess 參數；受測 Rocky 8.10 原始映像也缺少 `python3` 指令。
