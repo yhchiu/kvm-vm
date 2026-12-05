@@ -464,3 +464,25 @@ def test_rhel_check_reads_addresses_for_bound_mac(lab, monkeypatch):
     assert status['ipv4']['status'] == 'MATCH'
     assert status['ipv4']['observed'] == ['192.0.2.10/24']
     assert status['ipv6']['observed'] == []
+
+
+@pytest.mark.parametrize('config_only', [False, True])
+def test_backup_start_after_preflight(lab, monkeypatch, config_only):
+    prepare = m.prepare_operation_stage
+
+    def backup_starts(*args, **kwargs):
+        stage = prepare(*args, **kwargs)
+
+        def active_backup(name):
+            raise m.Error('Conflicting recovery operation')
+
+        monkeypatch.setattr(c, 'check_recovery_metadata', active_backup)
+        return stage
+
+    monkeypatch.setattr(m, 'prepare_operation_stage', backup_starts)
+    with pytest.raises(m.Error, match='Conflicting recovery operation'):
+        set_ip(*(['--config-only'] if config_only else []))
+    assert not lab.events
+    assert lab.seed.read_text() == 'original image'
+    assert m.yaml.safe_load(lab.path.read_text())['network']['ipv4']['address'] == '192.0.2.10/24'
+    assert pending()['phase'] == 'PREPARED'

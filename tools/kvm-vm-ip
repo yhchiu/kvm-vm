@@ -505,15 +505,10 @@ def cleanup_stages(seed_info, record):
 def apply_operation(name, record, path, cfg, desired, changes, seed_info, running, stage=None, *, recovery=False):
     """Never clear the journal until all requested effects have been verified."""
     selector = record['uuid']
-    try:
-        if not record['config_only']:
-            journal_phase(name, record, 'GUEST_APPLYING')
-            result = agent(selector, cfg['network']['mac'], changes, apply=True, token=record['token'])
-            print('Guest verified:', ', '.join(result['addresses']))
-            if result.get('backup'):
-                print('Guest backup:', result['backup'])
-        journal_phase(name, record, 'GUEST_APPLIED')
-        # Refuse unexpected policy/identity changes, even on legacy VMs.
+
+    def check_before_write():
+        core.check_recovery_metadata(name)
+        core.check_disk_jobs(name)
         if target(name) != (path, cfg) or core.domain_state(name) != ('running' if running else 'shut off'):
             raise Error('Policy or domain state changed during IP update')
         current_uuid, roots = identity(name, cfg, running)
@@ -521,11 +516,25 @@ def apply_operation(name, record, path, cfg, desired, changes, seed_info, runnin
             raise Error('Domain UUID or ownership changed during IP update')
         if seed_info and seed_inputs(prepare_seed(name, desired, roots, allow_empty=recovery)) != record['seed_inputs']:
             raise Error('Cloud-init inputs changed during IP update')
+
+    try:
+        check_before_write()
+        if not record['config_only']:
+            journal_phase(name, record, 'GUEST_APPLYING')
+            result = agent(selector, cfg['network']['mac'], changes, apply=True, token=record['token'])
+            print('Guest verified:', ', '.join(result['addresses']))
+            if result.get('backup'):
+                print('Guest backup:', result['backup'])
+        journal_phase(name, record, 'GUEST_APPLIED')
+        if not record['config_only']:
+            check_before_write()
         core.save_network_policy(path, cfg, desired)
         core.sync_native_path(path.parent)
         journal_phase(name, record, 'POLICY_SAVED')
         print('Saved provisioning:' if cfg['vm'].get('uuid') else 'Saved definition:', path)
         if stage:
+            core.check_recovery_metadata(name)
+            core.check_disk_jobs(name)
             if recovery:
                 install_seed(selector, *seed_info, stage, running, allow_empty=True)
             else:
@@ -751,7 +760,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import time
 import uuid
 
