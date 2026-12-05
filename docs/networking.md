@@ -317,6 +317,8 @@ On the hypervisor, compare the guest's solicited-node multicast membership
 with `ip maddr show dev MACVTAP_DEVICE`. Repeat the connectivity check from an
 independent peer with an empty neighbor entry.
 
+Shut off the VM and run `kvm-vm trust-macvtap NAME` to enable this setting for its managed primary NIC. Read the risk prompt and enter exactly `yes` in the terminal. The setting takes effect on the next start.
+
 On an isolated network where the administrator trusts the guest to change
 its receive filters, setting `trustGuestRxFilters='yes'` on the persistent
 libvirt `<interface type='direct'>` with model `virtio` propagated the

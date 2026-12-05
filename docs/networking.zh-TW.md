@@ -200,6 +200,8 @@ Phase 9.4 實驗中，peer 的鄰居快取已有紀錄時可連上靜態 IPv6 �
 可用宿主機的 `ip maddr show dev MACVTAP_DEVICE` 檢查是否已加入客體位址所需的
 solicited-node multicast 群組，再由獨立 peer 使用空的鄰居快取重測。
 
+要為單台 VM 啟用此設定，請先關機，再執行 `kvm-vm trust-macvtap NAME`。確認畫面會列出 VM、實體介面及開放的權限；在終端機輸入完整小寫 `yes` 才會啟用，下次啟動時生效。
+
 若網路管理員信任客體調整接收過濾器，可在持久 libvirt XML 的
 `<interface type='direct'>` 加上 `trustGuestRxFilters='yes'`，網卡模型使用
 `virtio`。實驗中完整關機再啟動後，宿主機取得所需群組，peer 成功完成鄰居探索並透過

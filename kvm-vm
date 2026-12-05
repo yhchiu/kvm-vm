@@ -6372,6 +6372,53 @@ def maintenance_target(name: str, *, operation: str = "Maintenance") -> Tuple[Pa
     return path, cfg
 
 
+@lifecycle_exclusive
+def cmd_trust_macvtap(args: argparse.Namespace) -> int:
+    name = args.name
+    _, cfg = maintenance_target(name, operation="Macvtap receive filter change")
+    net = cfg["network"]
+    if net.get("mode") != "macvtap" or domain_state(name) != "shut off":
+        raise KVMError("Shut off the managed Macvtap VM before changing its receive filters")
+    check_recovery_metadata(name)
+    root = read_domain_config(name)
+    uuid_value = root.findtext("uuid")
+    if cfg["vm"].get("uuid", uuid_value) != uuid_value:
+        raise KVMError("Managed domain UUID changed")
+    verify_owned_attachment(name, root, VM_DIR / f"{name}.qcow2", "disk")
+    binding = {"mac_at_binding": net["mac"]}
+    nic = native_primary_nic(root, binding)
+    source, model = nic.find("source"), nic.find("model")
+    if (nic.get("type") != "direct" or source is None or source.get("dev") != net.get("parent")
+            or source.get("mode") != "bridge" or model is None or model.get("type") != "virtio"):
+        raise KVMError("Expected the managed primary virtio Macvtap NIC in bridge mode")
+    if nic.get("trustGuestRxFilters") == "yes":
+        print(f"{name}: receive-filter trust is already enabled")
+        return 0
+    print(f"Risk: {name} will be allowed to propagate guest MAC, unicast/multicast filter "
+          f"and VLAN changes to its Macvtap device on {net['parent']}. "
+          "Enable this only for a trusted guest and network.")
+    if not sys.stdin.isatty():
+        raise KVMError("An interactive terminal and the exact answer yes are required")
+    try:
+        accepted = input("Accept this risk and enable receive-filter trust? Type yes: ")
+    except EOFError:
+        accepted = ""
+    if accepted != "yes":
+        raise KVMError("Cancelled. Receive-filter trust was not enabled")
+    if domain_state(name) != "shut off" or ET.tostring(read_domain_config(name)) != ET.tostring(root):
+        raise KVMError("Domain configuration or power state changed during confirmation")
+    nic.set("trustGuestRxFilters", "yes")
+    with tempfile.NamedTemporaryFile(suffix=".xml") as device:
+        device.write(ET.tostring(nic))
+        device.flush()
+        run(["virsh", "-c", LIBVIRT_URI, "update-device", uuid_value, device.name, "--config"], capture=True)
+    updated = read_domain_config(name)
+    if updated.findtext("uuid") != uuid_value or native_primary_nic(updated, binding).get("trustGuestRxFilters") != "yes":
+        raise KVMError("Could not verify persistent receive-filter trust")
+    print(f"{name}: receive-filter trust enabled for the next start")
+    return 0
+
+
 def maintenance_policy(args: argparse.Namespace, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if args.maintenance_command == "remove":
         raw = {"profile": "none"}
@@ -6777,6 +6824,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--dry-run", action="store_true", help="Run all pre-flight checks but do not create the VM")
     q.add_argument("--yes", action="store_true", help="Skip interactive confirmation (validation still runs)")
     q.set_defaults(func=cmd_create)
+
+    q = sp.add_parser("trust-macvtap", help="Enable receive-filter trust on one shut-off managed virtio Macvtap VM")
+    q.add_argument("name")
+    q.set_defaults(func=cmd_trust_macvtap)
 
     q = sp.add_parser("clone", help="Offline full clone of a VM, then sysprep and apply target YAML")
     q.add_argument("--console-password-file", help="New credential file in a private administrator-owned directory")

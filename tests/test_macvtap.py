@@ -167,3 +167,39 @@ def test_macvtap_dry_run_checks_parent_without_creating_guest(network_machine, m
     assert any(cmd[0] == "ip" for cmd in network_machine["commands"])
     assert not (kvm_vm.VM_DIR / "clone01.qcow2").exists()
     assert not (kvm_vm.STATE_DIR / "clone01.json").exists()
+
+
+@pytest.mark.parametrize("answer,terminal,enabled", [
+    ("yes", True, True), ("yes", False, False), ("YES", True, False),
+    ("y", True, False), ("", True, False), (" yes", True, False),
+])
+def test_receive_filter_consent(monkeypatch, capsys, answer, terminal, enabled):
+    import xml.etree.ElementTree as ET
+    from argparse import Namespace
+
+    domain = ET.fromstring("""<domain><uuid>11111111-1111-4111-8111-111111111111</uuid>
+        <devices><interface type="direct"><source dev="eno1" mode="bridge"/>
+        <model type="virtio"/><mac address="52:54:00:00:00:01"/></interface></devices></domain>""")
+    network = {"mode": "macvtap", "parent": "eno1", "mac": "52:54:00:00:00:01"}
+    monkeypatch.setattr(kvm_vm, "maintenance_target", lambda *a, **kw: (None, {"vm": {}, "network": network}))
+    monkeypatch.setattr(kvm_vm, "domain_state", lambda name: "shut off")
+    monkeypatch.setattr(kvm_vm, "check_recovery_metadata", lambda name: None)
+    monkeypatch.setattr(kvm_vm, "verify_owned_attachment", lambda *args: None)
+    monkeypatch.setattr(kvm_vm, "read_domain_config", lambda name: ET.fromstring(ET.tostring(domain)))
+    monkeypatch.setattr(kvm_vm.sys.stdin, "isatty", lambda: terminal)
+    monkeypatch.setattr("builtins.input", lambda prompt: answer)
+
+    def publish(cmd, **kwargs):
+        assert cmd[-1] == "--config" and cmd[3] == "update-device"
+        value = ET.parse(cmd[-2]).getroot().get("trustGuestRxFilters")
+        domain.find("./devices/interface").set("trustGuestRxFilters", value)
+
+    monkeypatch.setattr(kvm_vm, "run", publish)
+    invoke_change = kvm_vm.cmd_trust_macvtap.__wrapped__
+    if enabled:
+        assert invoke_change(Namespace(name="guest")) == 0
+    else:
+        with pytest.raises(kvm_vm.KVMError):
+            invoke_change(Namespace(name="guest"))
+    assert (domain.find("./devices/interface").get("trustGuestRxFilters") == "yes") == enabled
+    assert "VLAN" in capsys.readouterr().out
