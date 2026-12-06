@@ -981,7 +981,7 @@ def provisioning_network_data(policy: Dict[str, Any], mac: str) -> Dict[str, Any
     if not MAC_RE.fullmatch(mac):
         raise KVMError("Invalid primary NIC MAC")
     policy = validate_provisioning(policy)
-    return cloud_network_data({"network": {**policy["network"], "mac": mac}})
+    return cloud_network_data({"storage": {"image": policy["image"]}, "network": {**policy["network"], "mac": mac}})
 
 
 def resolve_file_path(path_str: str, definition_dir: Optional[Path] = None) -> Path:
@@ -2040,10 +2040,13 @@ def cloud_network_data(cfg: Dict[str, Any]) -> Dict[str, Any]:
     mac = cfg["network"]["mac"].lower()
     ipv4 = cfg["network"]["ipv4"]
     ipv6 = cfg["network"].get("ipv6") or {"method": "disabled"}
-    eth: Dict[str, Any] = {
-        "match": {"macaddress": mac},
-        "set-name": "eth0",
-    }
+    eth: Dict[str, Any] = {"match": {"macaddress": mac}}
+    image = cfg.get("storage", {}).get("image", {})
+    distro = image.get("distro") or cfg.get("vm", {}).get("os_variant") or image.get("os_variant")
+    # Resolute can bring the NIC up before cloud-init. Match its MAC without
+    # trying to rename an active kernel interface during network setup.
+    if distro != "ubuntu26.04":
+        eth["set-name"] = "eth0"
     if ipv4.get("method", "dhcp") == "dhcp":
         eth["dhcp4"] = True
     elif ipv4.get("method") == "static":

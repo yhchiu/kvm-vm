@@ -17,6 +17,8 @@ On an existing guest, configure the boot event once as root before restarting. A
 updates: {network: {when: [boot-new-instance, boot]}}
 ```
 
+On Ubuntu 26.04, the seed matches the primary NIC by MAC and keeps its kernel interface name. Use the observed interface name for guest-side diagnostics.
+
 ## Usage
 
 ```sh

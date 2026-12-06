@@ -279,3 +279,20 @@ def test_native_ip_recovery_after_guest_or_policy_failure(records, monkeypatch):
     assert definition.read_bytes() == legacy_before
     assert (vm.STATE_DIR / 'web.json').read_bytes() == state_before
     assert not guest_ip.journal_path('web').exists()
+
+
+@pytest.mark.parametrize('device_name,expected', [(None, 'MATCH'), ('eth0', 'MATCH'), ('other', 'MISMATCH')])
+def test_resolute_network_seed_matches_by_mac(records, monkeypatch, device_name, expected):
+    state, policy, _, _, definition = records
+    policy['image']['distro'] = 'ubuntu26.04'
+    cfg = yaml.safe_load(definition.read_text())
+    cfg['storage']['image']['distro'] = 'ubuntu26.04'
+    rendered = vm.cloud_network_data(cfg)
+    assert rendered == vm.provisioning_network_data(policy, MAC)
+    eth = rendered['ethernets']['eth0']
+    assert eth['match'] == {'macaddress': MAC} and 'set-name' not in eth
+    if device_name is not None:
+        eth['set-name'] = device_name
+    (Path(state['cloud_dir']) / 'network-config').write_text(yaml.safe_dump(rendered))
+    rows = audit(records, monkeypatch)
+    assert next(row['status'] for row in rows if row['field'] == 'cloud_init.network_config') == expected

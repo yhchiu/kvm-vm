@@ -5,6 +5,8 @@
 同時安裝或升級主程式與輔助工具。自訂執行檔路徑時，可由管理員透過
 `KVM_VM_CORE` 指定可信且同版本的主程式絕對路徑；`IP_DEST` 可調整安裝位置。
 
+Ubuntu 26.04 的 seed 以 MAC 比對主要網卡，保留核心指定的介面名稱。在客體內診斷時，請使用實際的介面名稱。
+
 ```sh
 sudo kvm-vm-ip list
 sudo kvm-vm-ip show web01 --json

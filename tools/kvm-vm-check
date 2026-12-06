@@ -1009,7 +1009,14 @@ def drift_native_domain(virsh, name, state, policy, no_guest):
                     expected = 'matches state'
                     status = 'MATCH' if actual == expected else 'MISMATCH'
                 elif mac:
-                    actual = 'matches policy' if data == core.provisioning_network_data(policy, mac) else 'differs from policy'
+                    rendered = core.provisioning_network_data(policy, mac)
+                    matches = data == rendered
+                    eth = rendered['ethernets']['eth0']
+                    if not matches and 'set-name' not in eth:
+                        # Earlier generated seeds explicitly named this MAC eth0.
+                        eth['set-name'] = 'eth0'
+                        matches = data == rendered
+                    actual = 'matches policy' if matches else 'differs from policy'
                     status = 'MATCH' if actual == expected else 'MISMATCH'
         except (RuntimeError, OSError, ValueError, core.yaml.YAMLError):
             pass
