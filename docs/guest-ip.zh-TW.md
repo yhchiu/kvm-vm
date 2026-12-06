@@ -46,7 +46,8 @@ updates: {network: {when: [boot-new-instance, boot]}}
 - 預設先準備 Seed，再修改 Guest 持久設定、驗證實際 IP／明確指定的 Gateway、
   原子性更新 YAML，最後換片。可能短暫中斷兩個 IP family 的連線；正式環境請使用
   Console／Out-of-band 管理及維護時段。不會自動重開機。
-- 未指定的 IP family 不改寫 Guest 設定與 YAML。盡量保留原有 RA、SLAAC、
+- 重新啟用網卡設定時，若另一個位址族的受管靜態位址在操作前符合設定，工具會等它恢復後才回報成功。
+  未指定的 IP family 不改寫 Guest 設定與 YAML。盡量保留原有 RA、SLAAC、
   Link-local 設定；NetworkManager 的 IPv6 `auto` 依 RA 宣告使用 DHCPv6，切換
   method 可能影響 RA 行為。驗證只確認位址及明確指定的預設路由存在，不證明 DHCP
   租約來源、DNS 解析、外部可達性或所有舊 Runtime IP 都已消失。

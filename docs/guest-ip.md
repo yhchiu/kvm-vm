@@ -61,7 +61,8 @@ an IP family, multi-address management or changing RA policy explicitly.
   gateway, atomically updates YAML and exchanges the seed. The guest is not
   rebooted. Network activation may interrupt both families temporarily. Use
   the console or another out-of-band path and a maintenance window.
-- A family not requested is not rewritten in the guest configuration or YAML.
+- When reactivating a profile, the tool waits for a previously observed static address in the unchanged family to return before reporting success.
+  A family not requested is not rewritten in the guest configuration or YAML.
   Existing RA/Link-local settings are retained where the backend supports it;
   NM IPv6 `auto` retains RA/SLAAC and requests DHCPv6 when advertised, while
   explicit `dhcp` mode follows NetworkManager's DHCPv6 semantics. Switching

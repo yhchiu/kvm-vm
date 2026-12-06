@@ -158,8 +158,8 @@ def reboot_only_guest(cfg, root, selector, *, inspect_custom):
     return False
 
 
-def agent(name, mac, changes=None, apply=False, *, token=None, fence=False):
-    payload = json.dumps({'mac': mac, 'changes': changes or {}, 'apply': apply, 'token': token, 'fence': fence})
+def agent(name, mac, changes=None, apply=False, *, token=None, fence=False, preserve=()):
+    payload = json.dumps({'mac': mac, 'changes': changes or {}, 'apply': apply, 'token': token, 'fence': fence, 'preserve': preserve})
     command = 'exec python3 -c ' + shlex.quote(GUEST_SCRIPT) + ' ' + shlex.quote(payload)
     return json.loads(core.maintenance_guest_exec(name, command, mutate=apply or fence, timeout_seconds=180 if changes else 60))
 
@@ -521,7 +521,9 @@ def apply_operation(name, record, path, cfg, desired, changes, seed_info, runnin
         check_before_write()
         if not record['config_only']:
             journal_phase(name, record, 'GUEST_APPLYING')
-            result = agent(selector, cfg['network']['mac'], changes, apply=True, token=record['token'])
+            preserve = [family['address'] for key, family in ip_policy(desired).items()
+                        if key not in changes and family['method'] == 'static']
+            result = agent(selector, cfg['network']['mac'], changes, apply=True, token=record['token'], preserve=preserve)
             print('Guest verified:', ', '.join(result['addresses']))
             if result.get('backup'):
                 print('Guest backup:', result['backup'])
@@ -789,13 +791,13 @@ def has_gateway(routes, gateway):
                for route in routes for hop in route.get('nexthops', [route]))
 
 
-def verify():
+def verify(preserved=()):
     # DHCP convergence and IPv6 DAD are asynchronous. This verifies addresses
     # and explicit default gateways, not remote reachability or DHCP leases.
     deadline = time.monotonic() + 12
     while True:
         actual = addresses()
-        valid = True
+        valid = all(address in actual for address in preserved)
         for key, cfg in changes.items():
             family = int(key[-1])
             matching = [a for a in actual if ip.ip_interface(a).version == family]
@@ -1071,6 +1073,10 @@ def main():
     if not request['apply']:
         print(json.dumps({'backend': backend, 'addresses': addresses()})); return
     obj, old, new = plan
+    # Reactivating a profile can temporarily remove the other family's static address.
+    # Preserve only addresses that matched before this update, including their prefix.
+    expected = {str(ip.ip_interface(a)) for a in request.get('preserve', [])}
+    preserved = expected.intersection(addresses()) if expected else set()
     saved = None
     try:
         if backend == 'NetworkManager':
@@ -1087,7 +1093,7 @@ def main():
                 run('netplan', 'generate'); run('netplan', 'apply')
             else:
                 run('ifup', nic)
-        actual = verify()
+        actual = verify(preserved)
         # Flush persistent guest configuration before reporting completion.
         os.sync()
     except Exception as exc:

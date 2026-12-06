@@ -58,7 +58,7 @@ def lab(tmp_path, monkeypatch):
                 raise m.Error('injected insert failure')
             data.attached = True
     monkeypatch.setattr(m, 'media', fake_media)
-    def fake_agent(name, mac, changes=None, apply=False, *, token=None, fence=False):
+    def fake_agent(name, mac, changes=None, apply=False, *, token=None, fence=False, preserve=()):
         assert name == '12345678-1234-4234-8234-123456789abc'
         if fence:
             data.events.append(('fence', token))
@@ -486,3 +486,14 @@ def test_backup_start_after_preflight(lab, monkeypatch, config_only):
     assert lab.seed.read_text() == 'original image'
     assert m.yaml.safe_load(lab.path.read_text())['network']['ipv4']['address'] == '192.0.2.10/24'
     assert pending()['phase'] == 'PREPARED'
+
+
+def test_verify_waits_for_preserved_static_family(monkeypatch):
+    ns = guest(monkeypatch, {'ipv4': {'method': 'static', 'address': '192.0.2.10/24'}})
+    v4, v6 = '192.0.2.10/24', '2001:db8::10/64'
+    samples = iter([[v4], [v4, v6]])
+    ns['addresses'] = lambda: next(samples)
+    delays = []
+    ns['time'] = SimpleNamespace(monotonic=lambda: 0, sleep=delays.append)
+    assert ns['verify']({v6}) == [v4, v6]
+    assert delays == [0.5]
