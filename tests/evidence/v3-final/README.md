@@ -1,6 +1,6 @@
 # Phase 9.4 release acceptance
 
-**Release decision: preview.** Keep the production native cutover gate off.
+**Release decision: v3.0.0.** Native management is enabled by default. The release owner accepted the unresolved historical failure diagnosis and requested formal publication.
 RHEL-family IP maintenance uses a reboot. The previous live preflight failed on all six tested AlmaLinux and Rocky Linux images. Cold IPv6 neighbor discovery failed with the default Macvtap receive filters.
 Bidirectional IPv6 passed with explicit filter propagation on an isolated trusted guest. See the release conditions below for the outstanding historical failure diagnosis and lab coverage limits.
 
@@ -93,10 +93,10 @@ With the original revision `412ccb5251abc72b71a41649b391631b30401125`, the recor
 
 | Category | Current decision |
 | --- | --- |
-| Historical regression | The three original failures have been mapped to tests, but the original assertions or tracebacks have not been recovered. Repeated passes and unrelated failures in a restricted rerun cannot establish their cause. The Phase 9.5 gate explicitly requires root-cause analysis of known failures. Keep the production gate off. |
+| Historical regression | The three original failures have been mapped to tests, but the original assertions or tracebacks have not been recovered. Repeated passes and unrelated failures in a restricted rerun cannot establish their cause. The release owner explicitly closed further investigation and accepted this exception for v3.0.0. |
 | Reliability and compatibility scope | Real failures, interrupted recovery, external backup coordination, first-use and replayed stale tokens, migration interruption, legacy downgrade from a sealed recovery point, and all tested restore points now have evidence. External tools still require operator coordination, and restoring a prior point discards later guest changes unless independently preserved. Arbitrary undocumented legacy layouts and all possible external writer timings have no blanket guarantee. |
 | Networking scope | RHEL-family managed updates use reboot. Default Macvtap filters failed cold IPv6 discovery on the tested topology. Explicit per-guest consent passed. The real backend, DHCP, DNS, RA and duplicate-address evidence above is scoped to the listed systems and configurations. |
-| Publication | Keep the preview name and production gate setting. The formal version change, post-cutover validation, release tag and release archive remain pending. |
+| Publication | On the remote KVM host a fresh Debian 12 VM created by the shipping binary had state v2 and a matching domain UUID. The guest responded through QGA, migration status reported ACTIVE with verified network identity, and clean shutdown completed. The formal release enables native creation and migration activation. Its offline suite passed 1,362 tests in 61.52 seconds, with one optional test skipped and 31 E2E tests deselected. |
 
 ## Fixes and evidence
 
@@ -121,4 +121,4 @@ The separate evidence archive contains redacted excerpts, selected XML fields,
 guest observations, injection results and regression summaries. Its
 `index.json` records both the raw source digest and the distributed excerpt
 digest. Retain the failed attempts when interpreting subsequent passes.
-The shipping cutover switch stays disabled and there is no v3.0.0 tag.
+See the formal release receipt for the tagged revision and archive verification.

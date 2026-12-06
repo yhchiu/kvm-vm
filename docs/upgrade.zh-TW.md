@@ -1,6 +1,6 @@
 # 從 State v1 升級受管 VM
 
-主程式與 companion 工具應安裝同一版本。安裝程式會更新執行檔與內建範本。既有 VM 繼續使用原本的 effective YAML 與 State v1。此預覽版的正式環境仍設有啟用閘門。
+主程式與 companion 工具應安裝同一版本。安裝程式會更新執行檔與內建範本。既有 VM 繼續使用原本的 effective YAML 與 State v1。3.0.0 預設以原生格式建立 VM，既有 VM 可逐台執行遷移啟用。
 
 ## 安裝前
 

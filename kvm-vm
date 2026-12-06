@@ -53,9 +53,8 @@ except ImportError:
     print("ERROR: PyYAML is required (Debian/Ubuntu: apt install python3-yaml; RHEL-family: dnf install python3-pyyaml)", file=sys.stderr)
     sys.exit(2)
 
-VERSION = "2.1.0"
-# Only enable after every reader, writer and recovery adapter is converted.
-NATIVE_CUTOVER_ENABLED = False
+VERSION = "3.0.0"
+NATIVE_CUTOVER_ENABLED = True
 LIBVIRT_URI = os.environ.get("KVM_VM_LIBVIRT_URI", "qemu:///system")
 BASE_DIR = Path(os.environ.get("KVM_VM_BASE_DIR", "/var/lib/libvirt/images/base"))
 VM_DIR = Path(os.environ.get("KVM_VM_DISK_DIR", "/var/lib/libvirt/images/vm"))

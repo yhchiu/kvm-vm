@@ -187,7 +187,7 @@ For running managed VMs, use `sudo kvm-vm maintenance apply web01 --profile bala
 | Look up a term such as Snapshot or Backup | [Glossary](GLOSSARY.md) |
 | Read why it is designed this way | [Architecture decisions](docs/adr/) |
 
-Pending Guest IP changes now require explicit recovery (`kvm-vm-ip recover NAME --resume` or `--rollback`) before managed lifecycle/IP/NAT/Forward writes can continue. See the [Guest IP recovery runbook](docs/guest-ip.md#failure-handling). Phase 9.4 is a preview. The [real-host acceptance report](tests/evidence/v3-final/README.md) lists the results and open release gates.
+Pending Guest IP changes now require explicit recovery (`kvm-vm-ip recover NAME --resume` or `--rollback`) before managed lifecycle/IP/NAT/Forward writes can continue. See the [Guest IP recovery runbook](docs/guest-ip.md#failure-handling). Version 3 enables native management. The [real-host acceptance report](tests/evidence/v3-final/README.md) lists the results and open release gates.
 
 ## Safety rules
 
@@ -258,14 +258,6 @@ See [Testing](tests/README.md) for the real-host tests.
 
 GPL-3.0. See [LICENSE](LICENSE).
 
-### v3 development preview
+### v3.0.0
 
-The `feat/libvirt-native-management` development branch includes **inactive**
-migration candidate preparation and a gated native lifecycle implementation.
-Existing VM management still uses v2 records. Do not activate or install staged
-candidates as live records. Phase 7–8 adds gated native publication, snapshot
-management and backup metadata adapters. Phase 8.5 implements a gated native
-restore writer, restricted cross-OS reinstall and shared lifecycle locking.
-Real-host acceptance and production activation remain outstanding. See the
-Phase 8.5 handoff, Phase 7–8 handoff, Phase 5–6 handoff, Phase 3–4 handoff,
-Phase 0–2 handoff and [ADR 0008](docs/adr/0008-libvirt-native-management.md).
+New VMs use native management records. Existing VMs keep their legacy records until explicit migration activation. Install the matching companion tools and verify a restorable backup before activation. See the [upgrade and downgrade runbook](docs/upgrade.md).

@@ -2,7 +2,7 @@
 
 Install matching core and companion binaries together. Installation updates the
 programs and vendor templates. Existing managed VMs continue using their
-effective definition and v1 state. Production activation is gated in this preview.
+effective definition and v1 state. Version 3 enables native creation and explicit migration activation.
 
 ## Before installation
 
