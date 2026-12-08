@@ -6,6 +6,8 @@ Bidirectional IPv6 passed with explicit filter propagation on an isolated truste
 
 ## Revisions and regression counts
 
+The commit IDs in this report identify the original runs. The current Git history uses redacted revisions. Keep the separately distributed evidence with its release receipt when checking those historical results.
+
 The branch is `feat/guest-ip-recovery`. Intake was
 `f7ed5c3b8686ed3a94d809029550fc2adff3d3c9`. The earlier tested production revision
 was `033ef80c92d2e960851919e87e19af2831189d53`. The lab-only native worktree

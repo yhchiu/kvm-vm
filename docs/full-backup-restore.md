@@ -18,7 +18,7 @@ survive loss of the original host and storage. This procedure uses
 > development work. `kvm-vm backup check-management NAME DIRECTORY` verifies
 > a sealed native metadata bundle only; it does not restore or verify the disk
 > backup. Do not use the legacy restore harness on a native bundle. See the
-> Phase 7–8 handoff.
+> [historical validation summary](../tests/V3_PHASE_7_8_VALIDATION.md).
 
 ## Initial validation profile
 

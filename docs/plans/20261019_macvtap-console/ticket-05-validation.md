@@ -47,14 +47,11 @@ provider supplies DHCP.
 - Both source and peer XML contain the enabled agent channel. The controlled
   DHCP server served only the source MAC and reserved `.246` address; upstream
   provider DHCP remains unknown and is not claimed as verified.
-- All run-owned guests were deleted by the real CLI. Original `lab-guest-a` and
-  `lab-guest-b` were restarted afterward. Their definitions/disks were never deleted.
+- All run-owned guests were deleted by the real CLI. The two preexisting guests were restarted
+  afterward. Their definitions/disks were never deleted.
 - Final smoke passed with 278 fast tests and harness compilation. Existing
   bridge/NAT behavior is covered by that regression suite; this ticket's real
   network run covers Macvtap, not a new full real-image bridge/NAT matrix.
-
-The complete nonsecret final report is retained as
-ticket-05-macvtap-results.json.
 
 Repeatable invocation and prerequisite handling are documented in
 [the acceptance guide](../../../tests/MACVTAP_ACCEPTANCE.md).
