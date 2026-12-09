@@ -68,19 +68,19 @@ sudo virsh net-start default
 sudo virsh net-autostart default
 ```
 
-**5. 從已安裝的範本建立 VM。** `ubuntu24-nat`（[原始 YAML](examples/ubuntu24-nat.yaml)）描述一台名為 `nat01` 的 Ubuntu 24.04 VM，有 2 個 vCPU、4 GiB 記憶體與 40 GiB 磁碟。
+**5. 從已安裝的範本建立 VM。** `debian13-nat`（[原始 YAML](examples/debian13-nat.yaml)）描述一台名為 `debian13-nat01` 的 Debian 13 VM，有 2 個 vCPU、4 GiB 記憶體與 40 GiB 磁碟。
 
 ```bash
 kvm-vm template list
-kvm-vm template show ubuntu24-nat
-sudo kvm-vm validate @ubuntu24-nat          # 檢查檔案並列出所有值
-sudo kvm-vm create @ubuntu24-nat --dry-run  # 一併檢查宿主機
-sudo kvm-vm create @ubuntu24-nat
+kvm-vm template show debian13-nat
+sudo kvm-vm validate @debian13-nat          # 檢查檔案並列出所有值
+sudo kvm-vm create @debian13-nat --dry-run  # 一併檢查宿主機
+sudo kvm-vm create @debian13-nat
 ```
 
 `create` 會自動驗證定義檔及執行宿主機預檢，再顯示生效定義檔並要求確認（Enter 預設 yes）。自動化請使用 `create --yes`；`--dry-run` 不會提示確認。
 
-第一次執行會下載 Ubuntu 雲端映像檔，可能需要幾分鐘。
+第一次執行會下載 Debian 雲端映像檔，可能需要幾分鐘。
 
 **6. 連線。** VM 開機後，cloud-init 需要一兩分鐘完成設定。
 
@@ -89,7 +89,7 @@ sudo kvm-vm list --ips    # 查詢位址
 ssh admin@<vm-ip>         # admin 即 cloud_init.user
 ```
 
-要移除這台測試 VM：`sudo kvm-vm delete nat01 --force --yes`。
+要移除這台測試 VM：`sudo kvm-vm delete debian13-nat01 --force --yes`。
 
 **下一步**：參考 [VM 範本](docs/templates.zh-TW.md)選擇其他發行版或自訂範本，參考 [VM 定義檔參考](docs/configuration.zh-TW.md)撰寫自己的定義檔，並用橋接或 Macvtap 模式讓 VM 接上 LAN（[網路設定](docs/networking.zh-TW.md)）。
 
@@ -102,7 +102,7 @@ ssh admin@<vm-ip>         # admin 即 cloud_init.user
 | 檢查定義檔（離線） | `kvm-vm validate vm.yaml` |
 | 在此宿主機預演建立 | `kvm-vm create vm.yaml --dry-run` |
 | 列出／查看範本 | `kvm-vm template list` / `kvm-vm template show NAME` |
-| 從範本建立 VM | `kvm-vm create @ubuntu24-nat` |
+| 從範本建立 VM | `kvm-vm create @debian13-nat` |
 | 從 YAML 檔案建立 VM | `kvm-vm create vm.yaml` |
 | 列出 VM 與位址 | `kvm-vm list --ips` |
 | 查看單台 VM 詳細資訊 | `kvm-vm status web01` |

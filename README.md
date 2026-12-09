@@ -83,23 +83,23 @@ sudo virsh net-start default
 sudo virsh net-autostart default
 ```
 
-**5. Create the VM from an installed template.** `ubuntu24-nat` ([source YAML](examples/ubuntu24-nat.yaml))
-describes `nat01`, an Ubuntu 24.04 VM with 2 vCPUs, 4 GiB of memory and a 40 GiB
+**5. Create the VM from an installed template.** `debian13-nat` ([source YAML](examples/debian13-nat.yaml))
+describes `debian13-nat01`, a Debian 13 VM with 2 vCPUs, 4 GiB of memory and a 40 GiB
 disk.
 
 ```bash
 kvm-vm template list
-kvm-vm template show ubuntu24-nat
-sudo kvm-vm validate @ubuntu24-nat          # check the file, show all values
-sudo kvm-vm create @ubuntu24-nat --dry-run  # also check the host
-sudo kvm-vm create @ubuntu24-nat
+kvm-vm template show debian13-nat
+sudo kvm-vm validate @debian13-nat          # check the file, show all values
+sudo kvm-vm create @debian13-nat --dry-run  # also check the host
+sudo kvm-vm create @debian13-nat
 ```
 
 `create` automatically validates the definition and runs host pre-flight checks,
 then displays the effective definition and asks for confirmation (Enter = yes).
 For automation, use `create --yes`; `--dry-run` never prompts.
 
-The first run downloads the Ubuntu cloud image, which can take a few minutes.
+The first run downloads the Debian cloud image, which can take a few minutes.
 
 **6. Connect.** cloud-init sets up the guest after it starts, which takes a
 minute or two.
@@ -109,7 +109,7 @@ sudo kvm-vm list --ips    # find the address
 ssh admin@<vm-ip>         # admin is cloud_init.user
 ```
 
-To remove the test VM: `sudo kvm-vm delete nat01 --force --yes`.
+To remove the test VM: `sudo kvm-vm delete debian13-nat01 --force --yes`.
 
 **Next steps:** choose or customize [VM templates](docs/templates.md), or write your own definition with the
 [VM definition reference](docs/configuration.md), and put VMs on your LAN with
@@ -125,7 +125,7 @@ option, and the [command reference](docs/commands.md) explains them.
 | Check a definition (offline) | `kvm-vm validate vm.yaml` |
 | Preview a create on this host | `kvm-vm create vm.yaml --dry-run` |
 | List / inspect templates | `kvm-vm template list` / `kvm-vm template show NAME` |
-| Create from a template | `kvm-vm create @ubuntu24-nat` |
+| Create from a template | `kvm-vm create @debian13-nat` |
 | Create from a YAML file | `kvm-vm create vm.yaml` |
 | List VMs with their addresses | `kvm-vm list --ips` |
 | Show one VM in detail | `kvm-vm status web01` |
