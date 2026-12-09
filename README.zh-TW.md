@@ -80,6 +80,13 @@ sudo kvm-vm create @debian13-nat
 
 `create` 會自動驗證定義檔及執行宿主機預檢，再顯示生效定義檔並要求確認（Enter 預設 yes）。自動化請使用 `create --yes`；`--dry-run` 不會提示確認。
 
+若要調整部分值而不修改 YAML，可使用[環境變數覆寫](docs/configuration.zh-TW.md#環境變數覆寫)。下例以同一範本預演第二台資源較多的 VM `debian13-nat02`（移除 `--dry-run` 即實際建立）：
+
+```bash
+sudo KVM_VM_NAME=debian13-nat02 KVM_VM_VCPUS=4 KVM_VM_MEMORY=8192 KVM_VM_DISK=80 \
+  kvm-vm create @debian13-nat --dry-run
+```
+
 第一次執行會下載 Debian 雲端映像檔，可能需要幾分鐘。
 
 **6. 連線。** VM 開機後，cloud-init 需要一兩分鐘完成設定。

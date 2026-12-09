@@ -58,7 +58,7 @@ sudo kvm-vm validate @hosting-standard
 
 新增 create 範本採用 2 vCPU、4 GiB RAM、40 GiB Disk、q35、自動 MAC、SSH key-only 的 `admin`、QGA 及 balanced 維護政策。它們不是自動偵測宿主機的設定。NAT 需要已啟用的 `default` libvirt 網路，Bridge 需要已存在的 `br0`（或自訂 bridge），Macvtap 需要實際存在的 Ethernet 介面（`eno1` 只是範例），一般無法直接與 Host 通訊。詳見[網路設定](networking.zh-TW.md)。Static IP 範本應先依 LAN 實際設定調整，Host 預檢不能保證 IP 無衝突。
 
-可使用現有的[環境變數覆寫](configuration.zh-TW.md)功能調整名稱、IP、資源等設定，而不必修改範本：
+可使用現有的[環境變數覆寫](configuration.zh-TW.md#環境變數覆寫)功能調整名稱、IP、資源等設定，而不必修改範本：
 
 ```sh
 sudo KVM_VM_NAME=web03 KVM_VM_DISK=80 kvm-vm create @debian13-nat

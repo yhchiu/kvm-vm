@@ -99,6 +99,16 @@ sudo kvm-vm create @debian13-nat
 then displays the effective definition and asks for confirmation (Enter = yes).
 For automation, use `create --yes`; `--dry-run` never prompts.
 
+To change some values without editing the YAML, set
+[environment overrides](docs/configuration.md#environment-overrides). This
+previews a second VM, `debian13-nat02`, from the same template with more
+resources (drop `--dry-run` to create it):
+
+```bash
+sudo KVM_VM_NAME=debian13-nat02 KVM_VM_VCPUS=4 KVM_VM_MEMORY=8192 KVM_VM_DISK=80 \
+  kvm-vm create @debian13-nat --dry-run
+```
+
 The first run downloads the Debian cloud image, which can take a few minutes.
 
 **6. Connect.** cloud-init sets up the guest after it starts, which takes a
