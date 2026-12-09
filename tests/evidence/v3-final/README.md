@@ -6,7 +6,15 @@ Bidirectional IPv6 passed with explicit filter propagation on an isolated truste
 
 ## Revisions and regression counts
 
-The commit IDs in this report identify the original runs. The current Git history uses redacted revisions. Keep the separately distributed evidence with its release receipt when checking those historical results.
+The commit IDs for the original runs match the separately distributed evidence
+and its release receipt. For source lookup in the rewritten Git history, use
+the `v3.0.0` tag for the release and these corresponding commits for the fixes
+discussed below.
+
+| Change | Original commit | Rewritten commit |
+| --- | --- | --- |
+| Preserve the other static address during IP reactivation | `146dcc8` | `10a1f5b` |
+| Retain the Ubuntu 26.04 guest interface name | `a0bb490` | `26f4cf7` |
 
 The branch is `feat/guest-ip-recovery`. Intake was
 `f7ed5c3b8686ed3a94d809029550fc2adff3d3c9`. The earlier tested production revision

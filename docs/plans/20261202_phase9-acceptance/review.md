@@ -1,13 +1,15 @@
 # Phase 9 independent review
 
-The release decision and the host matrix are in
-[acceptance-report.md](acceptance-report.md). v3.0.0 is not tagged.
+This review records the Phase 9 state before the v3.0.0 release. The Phase 9
+decision and host matrix are in [acceptance-report.md](acceptance-report.md).
+The commit IDs below refer to the trees as reviewed, before the Git history
+was rewritten.
 
 Reviewed production tree: `bb41ead` on `feat/libvirt-native-management`.
 Lab tree with the cutover gate enabled: `14155a8` on `lab/native-cutover`.
-Review baseline: `0d75bc6`. That commit is still an ancestor of both trees.
-The production gate `NATIVE_CUTOVER_ENABLED` stays false. The version string
-is still `2.1.0`. There is no `v3.0.0` tag.
+Review baseline: `0d75bc6`, then an ancestor of both reviewed trees.
+At the time of review, the production gate `NATIVE_CUTOVER_ENABLED` was
+false, the version string was `2.1.0`, and v3.0.0 had yet to be tagged.
 
 This is a code and real-host review of the native-management branch. It is
 not a production-ready declaration. Real-host checks ran on a remote Debian
