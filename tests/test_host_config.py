@@ -3,6 +3,8 @@ import runpy
 
 import pytest
 
+from test_unit import kvm_vm as vm
+
 ROOT = Path(__file__).resolve().parents[1]
 config = runpy.run_path(str(ROOT / "tools/kvm_vm_config.py"))
 parse = config["parse_config"]
@@ -19,3 +21,47 @@ def test_literal_host_settings():
 def test_invalid_setting_has_location(line):
     with pytest.raises(ValueError, match=r"config.env:2:"):
         parse(["", line], "config.env")
+
+
+@pytest.fixture
+def defaults(monkeypatch):
+    values = {"KVM_VM_NAME": "guest", "KVM_VM_VCPUS": "4", "KVM_VM_OS": "debian13",
+              "KVM_VM_IPV4": "192.0.2.10/24", "KVM_VM_GATEWAY": "192.0.2.1",
+              "KVM_VM_DNS": "192.0.2.53", "KVM_VM_MACVTAP": "eno1",
+              "KVM_VM_MEMORY_MIB": "4096", "KVM_VM_DISK_GIB": "35"}
+    monkeypatch.setattr(vm, "HOST_CONFIG", values)
+    return {"cloud_init": {"ssh_authorized_keys": ["ssh-ed25519 AAAA test"]}}
+
+
+def test_definition_uses_host_defaults(defaults):
+    cfg = vm.normalize_definition(defaults)
+    assert cfg["vm"]["name"] == "guest" and cfg["vm"]["vcpus"] == 4
+    assert cfg["vm"]["memory_mib"] == 4096 and cfg["storage"]["disk_gib"] == 35
+    assert cfg["storage"]["image"]["distro"] == "debian13"
+    assert cfg["network"]["parent"] == "eno1"
+    assert cfg["network"]["ipv4"] == {"method": "static", "address": "192.0.2.10/24",
+                                     "gateway": "192.0.2.1", "dns": ["192.0.2.53"]}
+
+
+def test_yaml_and_environment_precedence(defaults, monkeypatch):
+    defaults.update(vm={"name": "app", "vcpus": 2}, storage={"image": {"path": "/images/app.img"}},
+                    network={"mode": "nat", "ipv4": {"method": "static", "dns": []}})
+    cfg = vm.normalize_definition(defaults)
+    assert cfg["vm"]["vcpus"] == 2
+    assert cfg["storage"]["image"]["path"] == "/images/app.img"
+    assert cfg["storage"]["image"]["distro"] is None
+    assert cfg["network"]["mode"] == "nat" and cfg["network"]["ipv4"]["dns"] == []
+    monkeypatch.setenv("KVM_VM_VCPUS", "8")
+    monkeypatch.setenv("KVM_VM_DNS", "192.0.2.54")
+    assert vm.normalize_definition(defaults)["vm"]["vcpus"] == 8
+    assert vm.normalize_definition(defaults)["network"]["ipv4"]["dns"] == ["192.0.2.54"]
+
+
+def test_clone_prefers_source_and_reinstall_ignores_file(defaults):
+    cfg = vm.normalize_definition(defaults, for_clone=True)
+    vm.inherit_os_variant(cfg, "source", {"vm": {"os_variant": "rocky9"}})
+    assert cfg["vm"]["os_variant"] == "rocky9"
+    defaults.update(vm={"name": "saved"}, storage={"image": {"distro": "rocky9"}})
+    saved = vm.normalize_definition(defaults, use_host_defaults=False)
+    assert saved["vm"]["vcpus"] == 2
+    assert saved["network"]["ipv4"] == {"method": "dhcp"}
