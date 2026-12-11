@@ -9,6 +9,7 @@ VM 定義檔是描述一台 VM 的 YAML 檔。`validate`、`create`、`clone` �
 - [欄位參考](#欄位參考)
 - [作業系統映像檔](#作業系統映像檔)
 - [SSH 金鑰與連接埠](#ssh-金鑰與連接埠)
+- [主機設定檔](#主機設定檔)
 - [環境變數覆寫](#環境變數覆寫)
 - [宿主機路徑](#宿主機路徑)
 - [用 Git 管理定義檔](#用-git-管理定義檔)
@@ -317,6 +318,23 @@ cloud_init:
 - `clone` 使用目標定義檔的連接埠，未設定時為 22。使用 22 時，會移除來源 guest 的 `Port` 設定與 socket 設定檔，讓 SSH 回到映像檔預設值。
 - `reinstall` 沿用已儲存的連接埠。
 - 只修改定義檔不會改變執行中的 VM。
+
+## 主機設定檔
+
+管理者可建立 `/etc/kvm-vm/config.env`，為同一台宿主機的 CLI、附屬工具及安裝程式指定設定。工具每次啟動時讀取此固定路徑。檔案與上層目錄須屬於 root，且群組和其他使用者都沒有寫入權限。需要執行唯讀 CLI 的帳號也要能讀取檔案。
+
+```dotenv
+# 省略映像或 vCPU 的新 VM 使用這些值
+KVM_VM_OS=debian13
+KVM_VM_VCPUS=4
+KVM_VM_DNS=192.0.2.53,192.0.2.54
+```
+
+每行一個 `KEY=value`。可使用空行、`#` 註解、單引號與雙引號；含空白或 `#` 的值請加引號。值必須非空白字串，路徑須為絕對路徑。解析器將 `$` 視為普通字元。未知鍵會回報檔名及行號。安裝或升級會保留管理者的設定檔。
+
+對 VM 欄位，優先順序是本次環境變數、VM YAML 或範本、主機設定、內建預設值。自訂映像路徑或 URL 優先於主機 OS；靜態 IPv4 的 `dns: []` 表示保留空清單。Clone 優先沿用來源的 OS variant，reinstall 沿用儲存的 VM 設定。可用 `kvm-vm validate 定義檔.yaml` 預覽建立時的有效值。
+
+支援下方「環境變數覆寫」及「宿主機路徑」表中的鍵，另含 `KVM_VM_PROVISIONING_DIR`、`KVM_VM_FORWARD_DIR`、`KVM_VM_FORWARD_HOOK_DIR`、`KVM_VM_FORWARD_NETWORK_CONF`、`KVM_VM_BRIDGE_STATE_DIR`、`KVM_VM_BRIDGE_LOG`、`KVM_VM_MONITORING_DIR` 與 `KVM_VM_WRITER_DIR`。宿主機設定優先採用本次環境變數，其次是設定檔，最後才使用內建值。變更路徑只影響查找位置；既有 VM 磁碟與管理紀錄需另外遷移。
 
 ## 環境變數覆寫
 

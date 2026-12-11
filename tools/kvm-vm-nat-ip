@@ -15,6 +15,7 @@ import contextlib
 import ipaddress
 import json
 import os
+import runpy
 import re
 import shutil
 import subprocess
@@ -29,6 +30,11 @@ try:
 except ImportError:
     print("ERROR: PyYAML is required (apt install python3-yaml / dnf install python3-pyyaml)", file=sys.stderr)
     sys.exit(2)
+
+reader = Path(__file__).resolve().with_name("kvm_vm_config.py")
+host_settings = os.environ
+if reader.is_file() or os.path.lexists("/etc/kvm-vm/config.env"):
+    host_settings = runpy.run_path(str(reader))["HOST_SETTINGS"]
 
 VERSION = "1.0.0"
 
@@ -46,19 +52,19 @@ class NatIpError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 def libvirt_uri() -> str:
-    return os.environ.get("KVM_VM_LIBVIRT_URI", "qemu:///system")
+    return host_settings.get("KVM_VM_LIBVIRT_URI", "qemu:///system")
 
 
 def def_dir() -> Path:
-    return Path(os.environ.get("KVM_VM_DEF_DIR", "/etc/kvm-vm/definitions"))
+    return Path(host_settings.get("KVM_VM_DEF_DIR", "/etc/kvm-vm/definitions"))
 
 
 def forward_dir() -> Path:
-    return Path(os.environ.get("KVM_VM_FORWARD_DIR", "/etc/kvm-vm/forwards"))
+    return Path(host_settings.get("KVM_VM_FORWARD_DIR", "/etc/kvm-vm/forwards"))
 
 
 def state_dir() -> Path:
-    return Path(os.environ.get("KVM_VM_STATE_DIR", "/var/lib/kvm-vm/state"))
+    return Path(host_settings.get("KVM_VM_STATE_DIR", "/var/lib/kvm-vm/state"))
 
 
 def run(cmd: Sequence[str], *, check: bool = False, timeout: int = 30) -> subprocess.CompletedProcess:

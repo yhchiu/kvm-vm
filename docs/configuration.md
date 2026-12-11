@@ -11,6 +11,7 @@ VM's **effective definition** in `/etc/kvm-vm/definitions/NAME.yaml`.
 - [Field reference](#field-reference)
 - [OS images](#os-images)
 - [SSH keys and port](#ssh-keys-and-port)
+- [Host configuration file](#host-configuration-file)
 - [Environment overrides](#environment-overrides)
 - [Host paths](#host-paths)
 - [Keeping definitions in Git](#keeping-definitions-in-git)
@@ -391,6 +392,23 @@ How other commands treat the port:
   the image default.
 - `reinstall` keeps the saved port.
 - Editing a definition does not change a running VM.
+
+## Host configuration file
+
+Administrators can set host paths and VM defaults in `/etc/kvm-vm/config.env`. The CLI, companion tools and installer read this fixed location on startup. The file and its parent directory must be root-owned with group and other write access disabled. Give read access to accounts that run the read-only commands.
+
+```dotenv
+# Used by new definitions that omit the corresponding fields
+KVM_VM_OS=debian13
+KVM_VM_VCPUS=4
+KVM_VM_DNS=192.0.2.53,192.0.2.54
+```
+
+Write one `KEY=value` per line. Blank lines, `#` comments and single or double quotes are supported. Quote spaces and literal `#` characters. Values must be nonempty and host paths must be absolute. Dollar signs are literal. Unknown keys report the filename and line number. Installation and upgrades preserve the administrator's file.
+
+VM fields take their values from the process environment, explicit definition or template fields, the host file, then built-in defaults, in that order. An explicit image URL or local path takes precedence over the host OS. Static IPv4 with `dns: []` keeps its empty DNS list. Clones prefer the source OS variant, and reinstalls retain the VM's saved settings. Preview the effective create definition with `kvm-vm validate definition.yaml`.
+
+The file accepts the keys in the environment override and host path tables below, plus `KVM_VM_PROVISIONING_DIR`, `KVM_VM_FORWARD_DIR`, `KVM_VM_FORWARD_HOOK_DIR`, `KVM_VM_FORWARD_NETWORK_CONF`, `KVM_VM_BRIDGE_STATE_DIR`, `KVM_VM_BRIDGE_LOG`, `KVM_VM_MONITORING_DIR` and `KVM_VM_WRITER_DIR`. For host settings the process environment takes precedence over the file and built-in defaults. Changing a path changes where the tools look. Moving existing VM disks and management records requires a separate migration.
 
 ## Environment overrides
 

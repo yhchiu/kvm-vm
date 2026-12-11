@@ -3,6 +3,8 @@
 set -euo pipefail
 umask 077
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$ROOT/tools/host-settings.sh"
+load_host_settings "$ROOT/tools"
 TEMPLATES="$ROOT/tools/monitoring/central"
 CONFIG_DIR="${KVM_VM_CENTRAL_DIR:-/etc/kvm-vm/central}"
 COMMAND="${1:-up}"

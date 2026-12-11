@@ -2,6 +2,8 @@
 # Idempotently start the existing localhost-only exporter; reuse when active.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+. "$ROOT/tools/host-settings.sh"
+load_host_settings "$ROOT/tools"
 SYSTEMD_DIR="${KVM_VM_MONITORING_SYSTEMD_DIR:-/etc/systemd/system}"
 UNIT_NAME=kvm-vm-monitoring-exporter.service
 CONFIG_DIR="${KVM_VM_MONITORING_DIR:-/etc/kvm-vm/monitoring}"

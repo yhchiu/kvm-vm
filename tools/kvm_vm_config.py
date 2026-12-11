@@ -1,6 +1,7 @@
 """Read the optional administrator-owned host configuration as literal data."""
 
 import os
+from collections import ChainMap
 from pathlib import Path
 import shlex
 import stat
@@ -60,6 +61,7 @@ def read_config(path=CONFIG_PATH):
 
 try:
     SETTINGS = read_config()
+    HOST_SETTINGS = ChainMap(os.environ, SETTINGS)
 except (ValueError, OSError) as exc:
     sys.exit(f"ERROR: {exc}")
 

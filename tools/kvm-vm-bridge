@@ -18,6 +18,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import runpy
 import re
 import shutil
 import signal
@@ -29,13 +30,18 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+reader = Path(__file__).resolve().with_name("kvm_vm_config.py")
+host_settings = os.environ
+if reader.is_file() or os.path.lexists("/etc/kvm-vm/config.env"):
+    host_settings = runpy.run_path(str(reader))["HOST_SETTINGS"]
+
 VERSION = "1.0.0"
 # Linux accepts ';', '$' and backticks in an interface name. ifupdown pre-up
 # lines are shell, so only a letter-led name of at most 15 characters is usable.
 IFACE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,14}$")
 MAC_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
-STATE_DIR = Path(os.environ.get("KVM_VM_BRIDGE_STATE_DIR", "/var/lib/kvm-vm-bridge"))
-LOG_FILE = Path(os.environ.get("KVM_VM_BRIDGE_LOG", "/var/log/kvm-vm-bridge.log"))
+STATE_DIR = Path(host_settings.get("KVM_VM_BRIDGE_STATE_DIR", "/var/lib/kvm-vm-bridge"))
+LOG_FILE = Path(host_settings.get("KVM_VM_BRIDGE_LOG", "/var/log/kvm-vm-bridge.log"))
 DEFAULT_TIMEOUT = 120
 DEFAULT_BRIDGE = "br0"
 WATCHDOG_UNIT_PREFIX = "kvm-vm-bridge-rollback-"

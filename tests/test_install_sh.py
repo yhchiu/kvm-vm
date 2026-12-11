@@ -30,6 +30,7 @@ def installer(tmp_path, request):
     shutil.copytree(ROOT / 'examples', source / 'examples')
     (source / 'tools').mkdir()
     shutil.copy2(ROOT / 'tools/kvm_vm_config.py', source / 'tools/kvm_vm_config.py')
+    shutil.copy2(ROOT / 'tools/host-settings.sh', source / 'tools/host-settings.sh')
     bridge = source / 'tools/kvm-vm-bridge'
     bridge.touch()
     shutil.copy2(ROOT / "tools/kvm-vm-check", source / "tools/kvm-vm-check")

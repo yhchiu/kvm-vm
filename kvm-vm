@@ -57,11 +57,11 @@ except ImportError:
 
 VERSION = "3.0.0"
 NATIVE_CUTOVER_ENABLED = True
+helper = Path(__file__).resolve().with_name("kvm_vm_config.py")
+if not helper.is_file():  # Source checkout
+    helper = helper.parent / "tools" / helper.name
 HOST_CONFIG = {}
-if os.path.lexists("/etc/kvm-vm/config.env"):
-    helper = Path(__file__).resolve().with_name("kvm_vm_config.py")
-    if not helper.is_file():  # Source checkout
-        helper = helper.parent / "tools" / helper.name
+if helper.is_file() or os.path.lexists("/etc/kvm-vm/config.env"):
     HOST_CONFIG = runpy.run_path(str(helper))["SETTINGS"]
 host_settings = ChainMap(os.environ, HOST_CONFIG)
 LIBVIRT_URI = host_settings.get("KVM_VM_LIBVIRT_URI", "qemu:///system")
@@ -770,7 +770,7 @@ def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False, use_ho
         os_variant_val = vm.get("os_variant")
         if not for_clone and not (distro or url or local_path):
             distro = defaults.get("KVM_VM_OS")
-
+            os_variant_val = vm.get("os_variant", distro)
 
     if not for_clone:
         selected = sum(bool(x) for x in (distro, url, local_path))
@@ -840,16 +840,16 @@ def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False, use_ho
     env_dns = os.environ.get("KVM_VM_DNS")
 
     ipv4 = dict(network.get("ipv4") or {})
-    if not env_ipv4 and defaults.get("KVM_VM_IPV4"):
+    if env_ipv4 is None and defaults.get("KVM_VM_IPV4"):
         default_ip = defaults["KVM_VM_IPV4"]
-        if "method" not in ipv4:
-            if "/" in default_ip and "address" in ipv4:
-                ipv4["method"] = "static"
-            else:
-                env_ipv4 = default_ip
-        elif ipv4["method"] == "static" and "address" not in ipv4 and "/" in default_ip:
-            ipv4["address"] = default_ip
-    ipv4.setdefault("method", "dhcp")
+        if "/" in default_ip:
+            ipv4.setdefault("method", "static")
+            if ipv4["method"] == "static":
+                ipv4.setdefault("address", default_ip)
+        else:
+            ipv4.setdefault("method", default_ip.lower())
+    if not ipv4:
+        ipv4["method"] = "dhcp"
     if env_ipv4:
         env_ipv4_val = env_ipv4.strip()
         env_ipv4_lower = env_ipv4_val.lower()
@@ -862,7 +862,7 @@ def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False, use_ho
         else:
             raise KVMError("KVM_VM_IPV4 must be 'dhcp', 'disabled', or an IP interface with CIDR prefix (e.g. 192.168.10.50/24)")
 
-    if ipv4["method"] == "static":
+    if ipv4.get("method") == "static":
         if "gateway" not in ipv4 and env_gw is None:
             env_gw = defaults.get("KVM_VM_GATEWAY")
         if "dns" not in ipv4 and env_dns is None:

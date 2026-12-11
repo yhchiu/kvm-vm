@@ -43,6 +43,7 @@ SCENARIOS = ('connectivity', 'double-nat', 'metrics', 'same-name-vms',
 GUEST_FILES = (
     'install.sh',
     'tools/kvm_vm_config.py',
+    'tools/host-settings.sh',
     'kvm-vm',
     'tools/kvm-vm-bridge',
     'tools/kvm-vm-check',

@@ -4,6 +4,7 @@ import argparse
 import json
 import ipaddress
 import os
+import runpy
 from pathlib import Path
 import re
 import shutil
@@ -12,6 +13,11 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+
+reader = Path(__file__).resolve().with_name("kvm_vm_config.py")
+host_settings = os.environ
+if reader.is_file() or os.path.lexists("/etc/kvm-vm/config.env"):
+    host_settings = runpy.run_path(str(reader))["HOST_SETTINGS"]
 
 SYS = Path('/sys/class/block')
 LOCAL_FS = {'ext4', 'ext3', 'xfs', 'f2fs'}
@@ -747,7 +753,7 @@ def drift_definition(name, state_dir, yaml, provisioning_dir=None):
     if state['version'] == 2:
         core = drift_core()
         state = core.validate_native_state(name, state)
-        policy_path = (provisioning_dir or Path(os.environ.get('KVM_VM_PROVISIONING_DIR', '/etc/kvm-vm/provisioning'))) / (name + '.yaml')
+        policy_path = (provisioning_dir or Path(host_settings.get('KVM_VM_PROVISIONING_DIR', '/etc/kvm-vm/provisioning'))) / (name + '.yaml')
         if not core.trusted_template_path(path, directory=False):
             raise ValueError('Unsafe native state')
         if not core.trusted_template_path(policy_path, directory=False):
@@ -1183,10 +1189,10 @@ def drift_main(args, ap):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('vms', nargs='*', help='domain names/UUIDs; default all defined domains')
-    ap.add_argument('--uri', default='qemu:///system', choices=['qemu:///system', 'qemu:///session'])
+    ap.add_argument('--uri', default=host_settings.get('KVM_VM_LIBVIRT_URI', 'qemu:///system'), choices=['qemu:///system', 'qemu:///session'])
     ap.add_argument('--drift', action='store_true', help='read-only managed configuration and ownership comparison')
-    ap.add_argument('--state-dir', default=os.environ.get('KVM_VM_STATE_DIR', '/var/lib/kvm-vm/state'), help='ownership record directory for --drift')
-    ap.add_argument('--provisioning-dir', default=os.environ.get('KVM_VM_PROVISIONING_DIR', '/etc/kvm-vm/provisioning'), help='native provisioning directory for --drift')
+    ap.add_argument('--state-dir', default=host_settings.get('KVM_VM_STATE_DIR', '/var/lib/kvm-vm/state'), help='ownership record directory for --drift')
+    ap.add_argument('--provisioning-dir', default=host_settings.get('KVM_VM_PROVISIONING_DIR', '/etc/kvm-vm/provisioning'), help='native provisioning directory for --drift')
     ap.add_argument('--no-guest', action='store_true', help='skip Guest Agent query in --drift mode')
     ap.add_argument('--disk', help='filter target, e.g. vda; requires exactly one VM')
     ap.add_argument('--watch', type=int, metavar='SECONDS')
@@ -1201,6 +1207,8 @@ def main(argv=None):
     ap.add_argument('--min-host-memory-gib', type=float, help='optional nominal host memory headroom policy')
     ap.add_argument('--version', action='version', version=VERSION)
     args = ap.parse_args(argv)
+    if args.uri not in ("qemu:///system", "qemu:///session"):
+        ap.error("--uri requires a local QEMU connection")
     if args.drift:
         if args.watch is not None or args.guest_trim or args.host_trim or args.disk or args.mountpoint or args.min_host_memory_gib is not None:
             ap.error('--drift is a separate audit mode; do not combine with TRIM/host audit options')

@@ -10,14 +10,8 @@ if [ "$(id -u)" != 0 ]; then
   exit 1
 fi
 
-if [ -e /etc/kvm-vm/config.env ] || [ -L /etc/kvm-vm/config.env ]; then
-  settings=$(python3 "$SOURCE_DIR/tools/kvm_vm_config.py")
-  while IFS= read -r setting; do
-    [ -z "$setting" ] || export "$setting"
-  done <<EOF
-$settings
-EOF
-fi
+. "$SOURCE_DIR/tools/host-settings.sh"
+load_host_settings "$SOURCE_DIR/tools"
 DEF_DIR="${KVM_VM_DEF_DIR:-/etc/kvm-vm/definitions}"
 PROVISIONING_DIR="${KVM_VM_PROVISIONING_DIR:-/etc/kvm-vm/provisioning}"
 FORWARD_DIR="${KVM_VM_FORWARD_DIR:-/etc/kvm-vm/forwards}"
@@ -137,7 +131,17 @@ for directory in "${KVM_VM_STATE_DIR:-/var/lib/kvm-vm/state}" \
 done
 
 if command -v restorecon >/dev/null 2>&1; then
-  restorecon -RF /var/lib/libvirt/images/base /var/lib/libvirt/images/vm /var/lib/libvirt/images/cloud-init || true
+  set --
+  for directory in "${KVM_VM_BASE_DIR:-/var/lib/libvirt/images/base}" \
+                   "${KVM_VM_DISK_DIR:-/var/lib/libvirt/images/vm}" \
+                   "${KVM_VM_CLOUD_DIR:-/var/lib/libvirt/images/cloud-init}"; do
+    case "$directory" in
+      /var/lib/libvirt/images/base|/var/lib/libvirt/images/vm|/var/lib/libvirt/images/cloud-init)
+        set -- "$@" "$directory" ;;
+      *) restorecon -F "$directory" || true ;;
+    esac
+  done
+  if [ "$#" -gt 0 ]; then restorecon -RF "$@" || true; fi
 fi
 
 echo "Installed: $DEST"

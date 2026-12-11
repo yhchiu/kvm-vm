@@ -65,3 +65,34 @@ def test_clone_prefers_source_and_reinstall_ignores_file(defaults):
     saved = vm.normalize_definition(defaults, use_host_defaults=False)
     assert saved["vm"]["vcpus"] == 2
     assert saved["network"]["ipv4"] == {"method": "dhcp"}
+
+
+def test_reader_rejects_unsafe_file(tmp_path):
+    path = tmp_path / "config.env"
+    assert config["read_config"](path) == {}
+    path.write_text("KVM_VM_VCPUS=4\n", encoding="utf-8")
+    path.chmod(0o666)
+    with pytest.raises(ValueError, match="ownership"):
+        config["read_config"](path)
+    path.unlink()
+    path.symlink_to(tmp_path / "missing")
+    with pytest.raises(ValueError, match="ownership"):
+        config["read_config"](path)
+
+
+@pytest.mark.parametrize(("tool", "variable", "accessor"), [
+    ("kvm-vm-forward", "KVM_VM_STATE_DIR", "state_dir"),
+    ("kvm-vm-nat-ip", "KVM_VM_DEF_DIR", "def_dir"),
+])
+def test_companion_uses_host_settings(tmp_path, monkeypatch, tool, variable, accessor):
+    from collections import ChainMap
+    import os
+
+    load_tool = runpy.run_path
+    settings = ChainMap(os.environ, {variable: str(tmp_path)})
+    monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setattr(runpy, "run_path", lambda reader: {"HOST_SETTINGS": settings})
+    module = load_tool(str(ROOT / "tools" / tool))
+    assert module[accessor]() == tmp_path
+    monkeypatch.setenv(variable, str(tmp_path / "override"))
+    assert module[accessor]() == tmp_path / "override"
