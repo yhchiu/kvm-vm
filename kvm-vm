@@ -2770,8 +2770,21 @@ def native_primary_nic(root: ET.Element, binding: Dict[str, Any]) -> ET.Element:
     return matches[0]
 
 
+def report_disk_link(path: Path, operation: str, duration: str) -> None:
+    target = path.resolve()
+    if path != target:
+        eprint(f"{operation}: {path} -> {target}. Keep the link unchanged {duration}.")
+
+
+def reject_disk_file_link(path: Path) -> None:
+    if path.is_symlink():
+        raise KVMError(f"System disk is a symlink: {path}. Only its directory may be a symlink.")
+
+
 def verify_owned_attachment(name: str, root: ET.Element, path: Path, device: str) -> None:
-    if path.resolve() != path or not path.is_file():
+    if device == "disk":
+        reject_disk_file_link(path)
+    if not path.is_file() or (device != "disk" and path.resolve() != path):
         raise KVMError(f"Missing or noncanonical owned {device} for {name}")
     matches = [item for item in root.findall(f"./devices/disk[@device='{device}']")
                if item.get("type") == "file" and item.find("source") is not None
@@ -3088,6 +3101,7 @@ def migration_report(args: argparse.Namespace, *, stage: bool) -> int:
     failed = False
     for name in names:
         try:
+            report_disk_link(VM_DIR / f"{name}.qcow2", "Migration disk", "from prepare through activation")
             state = load_state(name)
             if state and state.get("version") == 2:
                 validate_native_state(name, state)
@@ -3125,6 +3139,7 @@ def activate_native_migration(name: str) -> None:
     """Activate a fresh staged candidate; state is the sole cutover marker."""
     require_native_cutover()
     validate_native_directories()
+    report_disk_link(VM_DIR / f"{name}.qcow2", "Migration disk", "until activation completes")
     current = load_state(name)
     if current and current.get("version") == 2:
         native_lifecycle_context(name, current)
@@ -3210,6 +3225,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     if domain_exists(name):
         raise KVMError(f"Domain already exists: {name}")
     disk = VM_DIR / f"{name}.qcow2"
+    report_disk_link(disk, "Create disk", "until creation or recovery completes")
     check_create_state(name, disk)
     check_new_artifacts(name, disk)
     destination = vars(args).get("console_password_file")
@@ -3633,7 +3649,7 @@ def native_reinstall_preflight(name: str, state: Dict[str, Any], *, force: bool)
     if autostart not in {"enable", "disable", "yes", "no"}:
         raise KVMError("Cannot determine domain autostart policy")
     check_recovery_metadata(name)
-    if checked_domain_disk(name, state) != Path(state["disk"]):
+    if checked_domain_disk(name, state) != Path(state["disk"]).resolve():
         raise KVMError("Native system disk identity changed")
     verify_native_resources(name, state, read_domain_config(name, inactive=False))
     device = next(item for item in root.findall("./devices/disk[@device='disk']")
@@ -3915,10 +3931,13 @@ def native_reinstall(args: argparse.Namespace, state: Dict[str, Any]) -> int:
 
 @lifecycle_exclusive
 def cmd_reinstall(args: argparse.Namespace) -> int:
-    if NAME_RE.fullmatch(args.name):
-        active = load_state(args.name)
-        if active and active.get("version") == 2:
-            return native_reinstall(args, active)
+    require_vm_name(args.name)
+    active = load_state(args.name)
+    managed_disk = Path((active or {}).get("disk") or VM_DIR / f"{args.name}.qcow2")
+    reject_disk_file_link(managed_disk)
+    report_disk_link(managed_disk, "Reinstall disk", "until reinstall or recovery completes")
+    if active and active.get("version") == 2:
+        return native_reinstall(args, active)
     require_commands(["virsh", "virt-install", "qemu-img"])
     require_cloud_seed_generator()
     ensure_dirs()
@@ -3998,7 +4017,7 @@ def cmd_reinstall(args: argparse.Namespace) -> int:
     current_disk = checked_domain_disk(name, state)
     check_storage_dependents(name, current_disk, state)
     base = acquire_base_image(cfg, args.refresh_image)
-    disk = current_disk
+    disk = managed_disk if managed_disk.resolve() == current_disk else current_disk
     password_hash = deliver_console_credential(cfg, destination, preview=False)
     # An exclusively created directory owns both conversion intermediates and
     # the prepared image; never remove a previous attempt's staging files.
@@ -4396,6 +4415,8 @@ def cmd_delete(args: argparse.Namespace) -> int:
     native = bool(state and state.get("version") == 2)
     if native:
         state, _, _ = native_lifecycle_context(name, state)
+    if state and state.get("disk"):
+        report_disk_link(Path(state["disk"]), "Delete VM", "until deletion or recovery completes")
     expected = assert_recorded_managed_paths(name, state) if state and not args.keep_storage else None
     check_recovery_metadata(name)
     current_disk = checked_domain_disk(name, state, keep_storage=args.keep_storage)

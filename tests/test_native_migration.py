@@ -175,3 +175,26 @@ def test_stage_failure_retains_legacy(host, monkeypatch):
         vm.stage_native_migration('web', files)
     assert (definition.read_bytes(), sp.read_bytes()) == before
     assert not list((vm.STATE_DIR / 'migrations').iterdir())
+
+
+def test_migration_through_disk_directory_link(host, capsys):
+    cfg, state, root, definition, sp = host
+    physical = vm.VM_DIR.with_name('physical')
+    vm.VM_DIR.rename(physical)
+    vm.VM_DIR.symlink_to(physical, target_is_directory=True)
+    for action in ('status', 'prepare', 'activate'):
+        argv = ['migrate', action, 'web']
+        if action != 'status':
+            argv.append('--yes')
+        args = vm.build_parser().parse_args(argv)
+        assert args.func(args) == 0
+        assert str(physical / 'web.qcow2') in capsys.readouterr().err
+    assert json.loads(sp.read_text())['disk'] == state['disk']
+
+
+def test_migration_rejects_disk_file_link(host):
+    disk = vm.VM_DIR / 'web.qcow2'
+    target = disk.rename(disk.with_suffix('.original'))
+    disk.symlink_to(target)
+    with pytest.raises(vm.KVMError, match='System disk is a symlink'):
+        vm.prepare_native_migration('web')
