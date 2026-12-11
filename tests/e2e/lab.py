@@ -42,6 +42,7 @@ SCENARIOS = ('connectivity', 'double-nat', 'metrics', 'same-name-vms',
 # Files installed on the disposable monitoring guests, including templates.
 GUEST_FILES = (
     'install.sh',
+    'tools/kvm_vm_config.py',
     'kvm-vm',
     'tools/kvm-vm-bridge',
     'tools/kvm-vm-check',

@@ -22,6 +22,8 @@ import json
 import logging
 import os
 import random
+import runpy
+from collections import ChainMap
 import re
 import secrets
 import shlex
@@ -55,18 +57,25 @@ except ImportError:
 
 VERSION = "3.0.0"
 NATIVE_CUTOVER_ENABLED = True
-LIBVIRT_URI = os.environ.get("KVM_VM_LIBVIRT_URI", "qemu:///system")
-BASE_DIR = Path(os.environ.get("KVM_VM_BASE_DIR", "/var/lib/libvirt/images/base"))
-VM_DIR = Path(os.environ.get("KVM_VM_DISK_DIR", "/var/lib/libvirt/images/vm"))
-STATE_DIR = Path(os.environ.get("KVM_VM_STATE_DIR", "/var/lib/kvm-vm/state"))
-CLOUD_DIR = Path(os.environ.get("KVM_VM_CLOUD_DIR", "/var/lib/libvirt/images/cloud-init"))
-DEF_DIR = Path(os.environ.get("KVM_VM_DEF_DIR", "/etc/kvm-vm/definitions"))
-PROVISIONING_DIR = Path(os.environ.get("KVM_VM_PROVISIONING_DIR") or "/etc/kvm-vm/provisioning")
-TEMPLATE_DIR = Path(os.environ.get("KVM_VM_TEMPLATE_DIR") or "/etc/kvm-vm/templates")
+HOST_CONFIG = {}
+if os.path.lexists("/etc/kvm-vm/config.env"):
+    helper = Path(__file__).resolve().with_name("kvm_vm_config.py")
+    if not helper.is_file():  # Source checkout
+        helper = helper.parent / "tools" / helper.name
+    HOST_CONFIG = runpy.run_path(str(helper))["SETTINGS"]
+host_settings = ChainMap(os.environ, HOST_CONFIG)
+LIBVIRT_URI = host_settings.get("KVM_VM_LIBVIRT_URI", "qemu:///system")
+BASE_DIR = Path(host_settings.get("KVM_VM_BASE_DIR", "/var/lib/libvirt/images/base"))
+VM_DIR = Path(host_settings.get("KVM_VM_DISK_DIR", "/var/lib/libvirt/images/vm"))
+STATE_DIR = Path(host_settings.get("KVM_VM_STATE_DIR", "/var/lib/kvm-vm/state"))
+CLOUD_DIR = Path(host_settings.get("KVM_VM_CLOUD_DIR", "/var/lib/libvirt/images/cloud-init"))
+DEF_DIR = Path(host_settings.get("KVM_VM_DEF_DIR", "/etc/kvm-vm/definitions"))
+PROVISIONING_DIR = Path(host_settings.get("KVM_VM_PROVISIONING_DIR") or "/etc/kvm-vm/provisioning")
+TEMPLATE_DIR = Path(host_settings.get("KVM_VM_TEMPLATE_DIR") or "/etc/kvm-vm/templates")
 # The installer uses PREFIX/share; infer PREFIX for normal bin/sbin installs.
 _EXEC_DIR = Path(__file__).resolve().parent
 _INSTALL_PREFIX = _EXEC_DIR.parent if _EXEC_DIR.name in {"bin", "sbin"} else Path("/usr/local")
-BUILTIN_TEMPLATE_DIR = Path(os.environ.get("KVM_VM_BUILTIN_TEMPLATE_DIR")
+BUILTIN_TEMPLATE_DIR = Path(host_settings.get("KVM_VM_BUILTIN_TEMPLATE_DIR")
                             or _INSTALL_PREFIX / "share/kvm-vm/templates")
 DEFAULT_BRIDGE = "br0"
 DEFAULT_MACHINE = "q35"
@@ -5817,7 +5826,7 @@ def parse_domain_ids(text: str) -> Dict[str, str]:
 
 def read_monitoring_identity() -> Dict[str, Optional[str]]:
     """Read only the persisted public identity fields, never writer credentials."""
-    directory = Path(os.environ.get("KVM_VM_MONITORING_DIR", "/etc/kvm-vm/monitoring"))
+    directory = Path(host_settings.get("KVM_VM_MONITORING_DIR", "/etc/kvm-vm/monitoring"))
     path = directory / "remote.json"
     try:
         if directory.is_symlink():

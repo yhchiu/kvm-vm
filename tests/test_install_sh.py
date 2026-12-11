@@ -29,6 +29,7 @@ def installer(tmp_path, request):
     (source / 'kvm-vm').touch()
     shutil.copytree(ROOT / 'examples', source / 'examples')
     (source / 'tools').mkdir()
+    shutil.copy2(ROOT / 'tools/kvm_vm_config.py', source / 'tools/kvm_vm_config.py')
     bridge = source / 'tools/kvm-vm-bridge'
     bridge.touch()
     shutil.copy2(ROOT / "tools/kvm-vm-check", source / "tools/kvm-vm-check")
@@ -97,13 +98,14 @@ def test_default_install(installer):
         'install', '-Dm0755', str(source / 'tools/kvm-vm-forward'), '/usr/local/sbin/kvm-vm-forward',
         'install', '-Dm0755', str(source / 'tools/kvm-vm-nat-ip'), '/usr/local/sbin/kvm-vm-nat-ip',
         'install', '-Dm0755', str(source / 'tools/kvm-vm-ip'), '/usr/local/sbin/kvm-vm-ip',
+        'install', '-Dm0644', str(source / 'tools/kvm_vm_config.py'), '/usr/local/sbin/kvm_vm_config.py',
         'install', '-d', '-m0755', str(source.parent / 'definitions'),
         'install', '-d', '-m0700', str(source.parent / 'provisioning'),
         *[arg for directory in ('forwards', 'local', 'builtin')
           for arg in ('install', '-d', '-m0755', str(source.parent / directory))],
         *[arg for file in sorted((source / 'examples').glob('*.yaml'))
           for arg in ('install', '-T', '-m0644', str(file), str(source.parent / 'builtin' / file.name))],
-        *[arg for directory in DIRECTORIES for arg in ('install', '-d', '-m0755', directory)],
+        *[arg for directory in DIRECTORIES if not Path(directory).is_dir() for arg in ('install', '-d', '-m0755', directory)],
         'restorecon', '-RF', *DIRECTORIES[1:],
     ]
     assert 'Installed: /usr/local/sbin/kvm-vm-bridge' in result.stdout

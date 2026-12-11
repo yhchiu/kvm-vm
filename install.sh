@@ -3,11 +3,6 @@ set -eu
 
 PREFIX="${PREFIX:-/usr/local}"
 DEST="${DEST:-$PREFIX/sbin/kvm-vm}"
-DEF_DIR="${KVM_VM_DEF_DIR:-/etc/kvm-vm/definitions}"
-PROVISIONING_DIR="${KVM_VM_PROVISIONING_DIR:-/etc/kvm-vm/provisioning}"
-FORWARD_DIR="${KVM_VM_FORWARD_DIR:-/etc/kvm-vm/forwards}"
-TEMPLATE_DIR="${KVM_VM_TEMPLATE_DIR:-/etc/kvm-vm/templates}"
-BUILTIN_TEMPLATE_DIR="${KVM_VM_BUILTIN_TEMPLATE_DIR:-$PREFIX/share/kvm-vm/templates}"
 SOURCE_DIR="$(dirname "$0")"
 
 if [ "$(id -u)" != 0 ]; then
@@ -15,6 +10,19 @@ if [ "$(id -u)" != 0 ]; then
   exit 1
 fi
 
+if [ -e /etc/kvm-vm/config.env ] || [ -L /etc/kvm-vm/config.env ]; then
+  settings=$(python3 "$SOURCE_DIR/tools/kvm_vm_config.py")
+  while IFS= read -r setting; do
+    [ -z "$setting" ] || export "$setting"
+  done <<EOF
+$settings
+EOF
+fi
+DEF_DIR="${KVM_VM_DEF_DIR:-/etc/kvm-vm/definitions}"
+PROVISIONING_DIR="${KVM_VM_PROVISIONING_DIR:-/etc/kvm-vm/provisioning}"
+FORWARD_DIR="${KVM_VM_FORWARD_DIR:-/etc/kvm-vm/forwards}"
+TEMPLATE_DIR="${KVM_VM_TEMPLATE_DIR:-/etc/kvm-vm/templates}"
+BUILTIN_TEMPLATE_DIR="${KVM_VM_BUILTIN_TEMPLATE_DIR:-$PREFIX/share/kvm-vm/templates}"
 install -Dm0755 "$(dirname "$0")/kvm-vm" "$DEST"
 BRIDGE_SRC="$(dirname "$0")/tools/kvm-vm-bridge"
 BRIDGE_DEST="${BRIDGE_DEST:-$PREFIX/sbin/kvm-vm-bridge}"
@@ -38,6 +46,14 @@ IP_DEST="${IP_DEST:-$PREFIX/sbin/kvm-vm-ip}"
 if [ -f "$IP_SRC" ]; then
   install -Dm0755 "$IP_SRC" "$IP_DEST"
 fi
+helper_dir=$(dirname "$DEST")
+install -Dm0644 "$SOURCE_DIR/tools/kvm_vm_config.py" "$helper_dir/kvm_vm_config.py"
+for command in "$CHECK_DEST" "$BRIDGE_DEST" "$FORWARD_DEST" "$NAT_IP_DEST"; do
+  directory=$(dirname "$command")
+  if [ "$directory" != "$helper_dir" ]; then
+    install -Dm0644 "$SOURCE_DIR/tools/kvm_vm_config.py" "$directory/kvm_vm_config.py"
+  fi
+done
 # Reject untrusted template directories (including existing ancestors) before
 # creating or updating vendor files. These paths are used later by a root CLI.
 check_template_directory() {
@@ -113,10 +129,12 @@ for template in "$SOURCE_DIR"/examples/*.yaml; do
   fi
   install -T -m0644 "$template" "$target"
 done
-install -d -m0755 /var/lib/kvm-vm/state
-install -d -m0755 /var/lib/libvirt/images/base
-install -d -m0755 /var/lib/libvirt/images/vm
-install -d -m0755 /var/lib/libvirt/images/cloud-init
+for directory in "${KVM_VM_STATE_DIR:-/var/lib/kvm-vm/state}" \
+                 "${KVM_VM_BASE_DIR:-/var/lib/libvirt/images/base}" \
+                 "${KVM_VM_DISK_DIR:-/var/lib/libvirt/images/vm}" \
+                 "${KVM_VM_CLOUD_DIR:-/var/lib/libvirt/images/cloud-init}"; do
+  [ -d "$directory" ] || install -d -m0755 "$directory"
+done
 
 if command -v restorecon >/dev/null 2>&1; then
   restorecon -RF /var/lib/libvirt/images/base /var/lib/libvirt/images/vm /var/lib/libvirt/images/cloud-init || true
