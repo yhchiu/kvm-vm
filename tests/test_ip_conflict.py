@@ -271,7 +271,7 @@ def test_create_and_clone_dry_run_enforce_ip_conflict_and_escape_hatch(tmp_path,
     monkeypatch.setattr(kvm_vm, "domain_exists", lambda name: name == "web01")
     monkeypatch.setattr(kvm_vm, "domain_state", lambda name: "shut off")
     monkeypatch.setattr(kvm_vm, "load_state", lambda name: {"disk": str(src_disk)} if name == "web01" else None)
-    monkeypatch.setattr(kvm_vm, "checked_domain_disk", lambda name, st: src_disk)
+    monkeypatch.setattr(kvm_vm, "checked_domain_disk", lambda name, st, **kw: src_disk)
     monkeypatch.setattr(kvm_vm, "existing_macs", lambda: set())
 
     dup_yaml = tmp_path / "web02.yaml"

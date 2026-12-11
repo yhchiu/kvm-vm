@@ -268,3 +268,15 @@ def test_pending_reinstall_blocks_other_native_operations(native):
     args=vm.build_parser().parse_args(['delete','web','--yes'])
     with pytest.raises(vm.KVMError,match='Unresolved'): args.func(args)
     assert m.disk.exists()
+
+
+def test_clone_source_accepts_file_link_only_for_disk(native):
+    disk = native.disk
+    disk.symlink_to(disk.rename(disk.with_suffix('.original')))
+    vm.native_lifecycle_context('web', native.state, clone_source=True)
+    with pytest.raises(vm.KVMError, match='symlink'):
+        vm.native_lifecycle_context('web', native.state)
+    seed = native.seed
+    seed.symlink_to(seed.rename(seed.with_suffix('.original')))
+    with pytest.raises(vm.KVMError, match='owned cdrom'):
+        vm.native_lifecycle_context('web', native.state, clone_source=True)

@@ -2840,3 +2840,13 @@ def test_create_template_saves_effective_definition(stale_create, monkeypatch, t
     saved = kvm_vm.DEF_DIR / 'test01.yaml'
     assert kvm_vm.yaml_load(saved)['cloud_init']['ssh_authorized_keys'] == ['ssh-ed25519 AAAA resolved']
     assert path.read_bytes() == before
+
+
+def test_clone_dry_run_rejects_dangling_destination(reinstall_machine):
+    target = kvm_vm.VM_DIR / "clone01.qcow2"
+    target.symlink_to(target.with_suffix(".missing"))
+    args = reinstall_machine["args"]
+    args.dry_run = True
+    with pytest.raises(kvm_vm.KVMError, match="Existing artifacts"):
+        kvm_vm.cmd_clone(args)
+    assert target.is_symlink()
