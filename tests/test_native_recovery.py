@@ -195,3 +195,21 @@ def test_native_directories_cannot_alias_legacy(host, monkeypatch):
     monkeypatch.setattr(vm, 'PROVISIONING_DIR', vm.DEF_DIR)
     with pytest.raises(vm.KVMError, match='must be distinct'):
         vm.validate_native_directories()
+
+
+@pytest.mark.parametrize('action', ['delete', 'rollback'])
+def test_snapshot_through_directory_link(native_snapshot, action):
+    h, m, _ = native_snapshot
+    physical = m.VM_DIR.with_name('physical')
+    m.VM_DIR.rename(physical)
+    m.VM_DIR.symlink_to(physical, target_is_directory=True)
+    original = h.guest_data()
+    assert snap.create() == 0
+    h.write(b'after snapshot')
+    if action == 'delete':
+        assert snap.delete() == 0
+        assert h.guest_data() == b'after snapshot'
+    else:
+        assert snap.rollback(no_start=True) == 0
+        assert h.guest_data() == original
+    assert list(physical.iterdir()) == [physical / h.base.name]

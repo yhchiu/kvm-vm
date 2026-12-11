@@ -5236,7 +5236,10 @@ def cmd_snapshot_create(args: argparse.Namespace) -> int:
                        "combined with incremental Backup tracking; nothing was changed. "
                        + retire_checkpoints_hint(name, checkpoints))
     check_recovery_metadata(name)
-    disk = checked_domain_disk(name, state)
+    verified_disk = checked_domain_disk(name, state)
+    disk = Path(state.get("disk") or verified_disk)
+    reject_disk_file_link(disk)
+    report_disk_link(disk, "Snapshot disk", "from snapshot creation through deletion or rollback")
     system, cdroms, uuid, xml = snapshot_devices(name)
     if qemu_img_info(disk, shared=power == "running").get("format") != "qcow2":
         raise KVMError(f"Snapshots require a qcow2 system disk: {disk}")
@@ -5375,7 +5378,7 @@ def recorded_managed_overlay(name: str, record: Dict[str, Any]) -> Optional[Path
         expected = managed_snapshot_overlay(name, snapshot)
     except KVMError:
         return None
-    if Path(recorded) != expected:
+    if Path(recorded) not in (expected, expected.parent.resolve() / expected.name):
         return None
     return expected
 
@@ -5521,6 +5524,11 @@ def verify_native_snapshot_record(name: str, record: Dict[str, Any]) -> None:
     The normal native resource verifier intentionally rejects overlays. Here
     the existing snapshot topology checker verifies the exact overlay/base.
     """
+    disk = VM_DIR / f"{name}.qcow2"
+    reject_disk_file_link(disk)
+    if record.get("base"):
+        reject_disk_file_link(Path(record["base"]))
+    report_disk_link(disk, "Snapshot disk", "until snapshot deletion or rollback completes")
     active = load_state(name)
     native = bool(active and active.get("version") == 2)
     captured_native = record.get("management_version") == 2
