@@ -106,7 +106,7 @@ sudo kvm-vm create web01.yaml --dry-run
 sudo kvm-vm create web01.yaml --yes
 ```
 
-1. 執行與 `validate` 相同的定義檔及 SSH 金鑰驗證，再執行宿主機預檢（名稱、網路、殘留檔案、憑證路徑、已快取映像檔大小）。`mac: auto` 時挑選 MAC 位址。通過後顯示生效定義檔，並詢問 `Create VM 'NAME'? [Y/n]`。直接按 Enter 或輸入 `y`／`yes` 繼續，其他輸入取消。
+1. 執行與 `validate` 相同的定義檔及 SSH 金鑰驗證，再執行宿主機預檢（[CPU 相容性](configuration.zh-TW.md#cpu-模型)、名稱、網路、殘留檔案、憑證路徑、已快取映像檔大小）。`mac: auto` 時挑選 MAC 位址。通過後顯示生效定義檔，並詢問 `Create VM 'NAME'? [Y/n]`。直接按 Enter 或輸入 `y`／`yes` 繼續，其他輸入取消。
 2. 若映像檔尚未快取則下載（`--refresh-image` 會重新下載，詳見[映像檔快取](configuration.zh-TW.md#映像檔快取與---refresh-image)）。
 3. 把映像檔複製成新磁碟 `/var/lib/libvirt/images/vm/NAME.qcow2`，並擴充到 `disk_gib`。
 4. 寫入 cloud-init seed，並以 `virt-install` 定義 VM。
@@ -235,7 +235,7 @@ sudo kvm-vm reinstall web01 --os rocky9 --force --yes   # 腳本中、VM 執行�
 
 `--os`、`--image-url`、`--image-path` 只能擇一使用。
 
-`--dry-run` 會檢查定義檔、網路、SSH 金鑰與憑證路徑。快照、checkpoint 與磁碟相依性檢查只在實際 reinstall 時執行。
+`--dry-run` 會檢查定義檔、所選映像檔的 [CPU 相容性](configuration.zh-TW.md#cpu-模型)、網路、SSH 金鑰與憑證路徑。快照、checkpoint 與磁碟相依性檢查只在實際 reinstall 時執行。
 
 若 reinstall 被中斷，請見 [Interrupted reinstall](lifecycle-recovery-safety.md#interrupted-reinstall)（英文）。
 

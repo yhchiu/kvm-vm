@@ -195,6 +195,8 @@ def test_native_cross_os_only_changes_policy_and_os_metadata(native, monkeypatch
 
 def test_native_reinstall_v2_keeps_alias_and_exact_release(native, monkeypatch):
     setup_os_change(native, monkeypatch)
+    monkeypatch.setattr(vm, 'local_cpu_flags', lambda: vm.X86_V2)
+    ET.SubElement(native.root, 'cpu', mode='host-passthrough')
     native.args.os = 'almalinux10-v2'
     assert vm.cmd_reinstall(native.args) == 0
     assert vm.read_provisioning('web')['image']['distro'] == 'almalinux10-v2'
@@ -204,12 +206,36 @@ def test_native_reinstall_v2_keeps_alias_and_exact_release(native, monkeypatch):
 
 def test_native_reinstall_v2_rejects_previous_release(native, monkeypatch):
     setup_os_change(native, monkeypatch)
+    monkeypatch.setattr(vm, 'local_cpu_flags', lambda: vm.X86_V2)
     native.args.os = 'almalinux10-v2'
     row = 'almalinux9 | AlmaLinux | 9 | https://os.example/almalinux/9\n'
     monkeypatch.setattr(vm, 'run', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, row, ''))
     with pytest.raises(vm.KVMError, match='exact OS ID for almalinux10'):
         vm.cmd_reinstall(native.args)
     assert native.disk.read_bytes() == b'old system disk'
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+@pytest.mark.parametrize('override', [True, False])
+def test_native_reinstall_checks_persistent_cpu_before_stop(native, monkeypatch, dry_run, override):
+    m = native
+    setup_os_change(m, monkeypatch)
+    m.running = m.args.force = True
+    m.args.dry_run = dry_run
+    if override:
+        m.args.os = 'almalinux10-v2'
+    else:
+        m.args.os = None
+        m.policy['image']['distro'] = 'almalinux10-v2'
+        m.policy_path.write_bytes(vm.native_policy_bytes(m.policy))
+    cpu = ET.SubElement(m.root, 'cpu', mode='host-passthrough')
+    ET.SubElement(cpu, 'feature', name='sse4.2', policy='disable')
+    monkeypatch.setattr(vm, 'local_cpu_flags', lambda: vm.X86_V3)
+    before = m.policy_path.read_bytes()
+    with pytest.raises(vm.KVMError, match='almalinux10-v2 requires x86-64-v2.*sse4_2'):
+        vm.cmd_reinstall(m.args)
+    assert m.running and not m.cmds and m.policy_path.read_bytes() == before
+    assert m.disk.read_bytes() == b'old system disk'
 
 
 def test_native_cross_os_metadata_failure_retains_recovery(native, monkeypatch):

@@ -210,13 +210,24 @@ not the YAML default. See [Full backup and restore](full-backup-restore.md).
 
 ### CPU model
 
-`cpu: host-passthrough` gives the guest every feature of the host CPU. It is the
-right choice for a single host or identical hosts. If you plan live migration
+`cpu: host-passthrough` exposes host CPU features to the guest through KVM.
+It suits a single host or identical hosts. If you plan live migration
 between different CPU generations, choose a migratable CPU model instead.
 
 Rocky Linux 9, AlmaLinux 9 and `almalinux10-v2` require x86-64-v2. The standard
 `rocky10` and `almalinux10` images require x86-64-v3. The guest CPU must expose
 the required instructions, including when you select a CPU model for migration.
+
+For these aliases, `create` and `reinstall` (including `--dry-run`) check CPU
+compatibility before downloading an image or stopping a VM. The check uses
+the local host's common CPU flags, explicit feature masks and, for named
+models, the features reported by libvirt. Native reinstalls read the persistent
+domain XML. A known mismatch stops the operation and lists missing features.
+If the model cannot be verified, for example on an older libvirt release,
+the command warns and continues. Check the guest CPU before proceeding.
+
+`validate` stays offline. A custom URL or path has no known CPU requirement.
+Changing `os_variant` alone does not change the image or its CPU requirements.
 
 ## OS images
 

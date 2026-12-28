@@ -2031,7 +2031,8 @@ class TestCmdReinstall:
                 kvm_vm.cmd_reinstall(args)
 
     @pytest.mark.parametrize("distro", ["debian13", "almalinux10-v2"])
-    def test_dry_run_updates_os_and_keeps_other_configs(self, tmp_path, capsys, distro):
+    def test_dry_run_updates_os_and_keeps_other_configs(self, tmp_path, capsys, distro, monkeypatch):
+        monkeypatch.setattr(kvm_vm, "local_cpu_flags", lambda: kvm_vm.X86_V2)
         raw = {
             "version": 1,
             "vm": {
@@ -2119,7 +2120,8 @@ class TestCmdReinstall:
         assert cfg["cloud_init"]["packages"] == ["nginx", "curl"]
         assert cfg["cloud_init"]["timezone"] == "Asia/Taipei"
 
-    def test_reinstall_execution_flow(self, tmp_path):
+    def test_reinstall_execution_flow(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(kvm_vm, "local_cpu_flags", lambda: kvm_vm.X86_V2)
         raw = _minimal_raw(network={"mac": "52:54:00:99:88:77", "ipv4": {"method": "dhcp"}})
         def_file = tmp_path / "test01.yaml"
         kvm_vm.yaml_dump(def_file, raw)
@@ -2531,6 +2533,33 @@ def _create_args(tmp_path, monkeypatch, raw, *, dry_run=True):
     monkeypatch.setattr(kvm_vm, "existing_macs", lambda: set())
     monkeypatch.setattr(kvm_vm, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, "", ""))
     return kvm_vm.build_parser().parse_args(["create", str(definition)] + (["--dry-run"] if dry_run else ["--yes"]))
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_create_checks_effective_image_before_download(tmp_path, monkeypatch, dry_run):
+    args = _create_args(tmp_path, monkeypatch, _minimal_raw(), dry_run=dry_run)
+    monkeypatch.setenv("KVM_VM_OS", "almalinux10")
+    monkeypatch.setattr(kvm_vm, "local_cpu_flags", lambda: kvm_vm.X86_V2)
+    monkeypatch.setattr(kvm_vm, "acquire_base_image", lambda *args: pytest.fail("unexpected download"))
+    with pytest.raises(kvm_vm.KVMError, match="almalinux10 requires x86-64-v3.*almalinux10-v2"):
+        kvm_vm.cmd_create(args)
+    assert not list(kvm_vm.VM_DIR.iterdir())
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_legacy_reinstall_checks_override_before_stop(reinstall_machine, monkeypatch, dry_run):
+    m = reinstall_machine
+    m["power"] = "running"
+    m["args"].os = "rocky10"
+    m["args"].force = True
+    m["args"].dry_run = dry_run
+    monkeypatch.setattr(kvm_vm, "local_cpu_flags", lambda: kvm_vm.X86_V2)
+    monkeypatch.setattr(kvm_vm, "acquire_base_image", lambda *args: pytest.fail("unexpected download"))
+    with pytest.raises(kvm_vm.KVMError, match="rocky10 requires x86-64-v3"):
+        kvm_vm.cmd_reinstall(m["args"])
+    assert m["defined"] and m["power"] == "running"
+    for path, contents in m["originals"].items():
+        assert path.read_bytes() == contents
 
 
 def test_create_dry_run_rejects_disk_smaller_than_cached_image(tmp_path, monkeypatch):

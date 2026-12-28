@@ -113,11 +113,13 @@ DISTROS = {
         "url": "https://download.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2",
         "cache": "Rocky-9-GenericCloud-Base.latest.x86_64.qcow2",
         "os_variants": ["rocky9", "rocky8"],
+        "min_x86_level": 2,
     },
     "rocky10": {
         "url": "https://download.rockylinux.org/pub/rocky/10/images/x86_64/Rocky-10-GenericCloud-Base.latest.x86_64.qcow2",
         "cache": "Rocky-10-GenericCloud-Base.latest.x86_64.qcow2",
         "os_variants": ["rocky10", "rocky9"],
+        "min_x86_level": 3,
     },
     "almalinux8": {
         "url": "https://repo.almalinux.org/almalinux/8/cloud/x86_64/images/AlmaLinux-8-GenericCloud-latest.x86_64.qcow2",
@@ -128,16 +130,19 @@ DISTROS = {
         "url": "https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2",
         "cache": "AlmaLinux-9-GenericCloud-latest.x86_64.qcow2",
         "os_variants": ["almalinux9", "almalinux8"],
+        "min_x86_level": 2,
     },
     "almalinux10": {
         "url": "https://repo.almalinux.org/almalinux/10/cloud/x86_64/images/AlmaLinux-10-GenericCloud-latest.x86_64.qcow2",
         "cache": "AlmaLinux-10-GenericCloud-latest.x86_64.qcow2",
         "os_variants": ["almalinux10", "almalinux9"],
+        "min_x86_level": 3,
     },
     "almalinux10-v2": {
         "url": "https://repo.almalinux.org/almalinux/10/cloud/x86_64_v2/images/AlmaLinux-10-GenericCloud-latest.x86_64_v2.qcow2",
         "cache": "AlmaLinux-10-GenericCloud-latest.x86_64_v2.qcow2",
         "os_variants": ["almalinux10", "almalinux9"],
+        "min_x86_level": 2,
     },
 }
 
@@ -1269,6 +1274,115 @@ def bridged_ipv4_forward_warning(bridge: str, facts: Optional[Dict[str, Any]] = 
         f"iptables -I FORWARD 1 -o {bridge} -j ACCEPT. "
         "See docs/networking.md#bridged-guests-and-the-host-firewall."
     )
+
+
+# x86-64 psABI levels are cumulative. Linux reports usable AVX with xsave
+# when the kernel has enabled the extended register state.
+X86_V2 = frozenset("cx16 lahf_lm popcnt pni sse4_1 sse4_2 ssse3".split())
+X86_V3 = X86_V2.union("avx avx2 bmi1 bmi2 f16c fma abm movbe xsave".split())
+
+
+def x86_feature(name: str) -> str:
+    name = name.lower().replace(".", "_")
+    return {"sse3": "pni", "lzcnt": "abm", "osxsave": "xsave"}.get(name, name)
+
+
+def local_cpu_flags() -> Optional[set]:
+    """Use the common Linux flags across logical CPUs on a local KVM host."""
+    if LIBVIRT_URI not in ("qemu:///system", "qemu:///session"):
+        return None
+    common = None
+    try:
+        with Path("/proc/cpuinfo").open(encoding="ascii", errors="replace") as info:
+            for line in info:
+                key, _, value = line.partition(":")
+                if key.strip() == "flags" and value.strip():
+                    flags = {x86_feature(f) for f in value.split()}
+                    common = flags if common is None else common & flags
+    except OSError:
+        return None
+    return common
+
+
+def cpu_selection(cfg: Dict[str, Any], root: Optional[ET.Element]) -> Tuple[Optional[str], Dict[str, str], Optional[str]]:
+    """Read the CPU used for the next boot from virt-install options or persistent XML."""
+    if root is not None:
+        cpu = root.find("cpu")
+        if cpu is None:
+            return None, {}, None
+        model = cpu.get("mode", "custom")
+        if model == "custom":
+            model = cpu.findtext("model")
+        policies = {x86_feature(f.get("name", "")): f.get("policy", "require") for f in cpu.findall("feature")}
+        os_type = root.find("./os/type")
+        return model, policies, os_type.get("machine") if os_type is not None else None
+
+    model = None
+    policies = {}
+    for option in str(cfg["vm"]["cpu"]).split(","):
+        option = option.strip()
+        key, _, value = option.partition("=")
+        if key == "model" or (key == "mode" and value != "custom"):
+            model = value
+        elif key in ("disable", "forbid", "require", "force", "optional"):
+            policies[x86_feature(value)] = key
+        elif option.startswith(("-", "+")):
+            policies[x86_feature(option[1:])] = "disable" if option[0] == "-" else "force"
+        elif "=" not in option:
+            model = option
+    return model, policies, cfg["vm"]["machine"]
+
+
+def model_cpu_flags(model: str, machine: Optional[str]) -> Optional[set]:
+    """Ask libvirt to expand implicit features instead of guessing from a model name."""
+    if model == "host-model":
+        query = ["domcapabilities", "--expand-cpu-features"]
+    else:
+        query = ["hypervisor-cpu-baseline", "--model", model, "--features"]
+    query += ["--virttype", "kvm", "--arch", "x86_64"]
+    if machine:
+        query += ["--machine", machine]
+    try:
+        result = run(["virsh", "-c", LIBVIRT_URI, *query], capture=True, check=False, timeout=10)
+        if result.returncode:
+            return None
+        cpu = ET.fromstring(result.stdout)
+        if model == "host-model":
+            cpu = cpu.find("./cpu/mode[@name='host-model']")
+        if cpu is None or cpu.find("feature") is None:
+            return None
+        return {x86_feature(f.get("name", "")) for f in cpu.findall("feature")
+                if f.get("policy", "require") in ("require", "force")}
+    except (ET.ParseError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def check_image_cpu(cfg: Dict[str, Any], root: Optional[ET.Element] = None) -> None:
+    distro = cfg["storage"]["image"].get("distro")
+    level = DISTROS.get(distro, {}).get("min_x86_level")
+    if level is None:
+        return
+    required = X86_V3 if level == 3 else X86_V2
+    host = local_cpu_flags()
+    model, policies, machine = cpu_selection(cfg, root)
+    missing = required - host if host is not None else set()
+    missing |= {f for f in required if policies.get(f) in ("disable", "forbid")}
+    verified = model == "host-passthrough" and host is not None
+    if not missing and model and model != "host-passthrough":
+        flags = model_cpu_flags(model, machine)
+        if flags is not None:
+            enabled = {f for f, policy in policies.items() if policy in ("require", "force")}
+            optional = {f for f, policy in policies.items() if policy == "optional"}
+            absent = required - flags - enabled
+            missing = absent - optional
+            verified = not (absent & optional)
+    if missing:
+        hint = ("Try almalinux10-v2 on a v2 CPU." if missing.isdisjoint(X86_V2)
+                else "Consider rocky8 or almalinux8 on older CPUs.")
+        raise KVMError(f"{distro} requires x86-64-v{level}. Missing CPU features: "
+                       f"{', '.join(sorted(missing))}. Check the host and guest CPU model. {hint}")
+    if not verified:
+        log.warning("Cannot verify the guest CPU for %s. Confirm x86-64-v%s support before boot.", distro, level)
 
 
 def validate_bridge(bridge: str) -> None:
@@ -3262,6 +3376,7 @@ def confirm_create(cfg: Dict[str, Any], *, yes: bool) -> None:
 def cmd_create(args: argparse.Namespace) -> int:
     p, is_template = resolve_definition_path(args)
     cfg = load_validated_definition(p, is_template=is_template)
+    check_image_cpu(cfg)
     require_commands(["virsh", "virt-install", "qemu-img"])
     require_cloud_seed_generator()
     ensure_dirs()
@@ -3840,6 +3955,7 @@ def native_reinstall(args: argparse.Namespace, state: Dict[str, Any]) -> int:
     image = cfg["storage"]["image"]
     if not any(image.get(key) for key in ("distro", "url", "path")):
         raise KVMError("Native reinstall requires a configured base image")
+    check_image_cpu(cfg, root)
     policy = copy.deepcopy(old_policy)
     policy["image"] = {**image, **({"os_variant": cfg["vm"]["os_variant"]} if cfg["vm"]["os_variant"] else {})}
     policy = validate_provisioning(policy)
@@ -4044,6 +4160,7 @@ def cmd_reinstall(args: argparse.Namespace) -> int:
     if cfg["vm"]["name"] != name:
         raise KVMError(f"Definition VM name '{cfg['vm']['name']}' does not match target VM '{name}'")
 
+    check_image_cpu(cfg)
     validate_network_attachment(cfg["network"])
     check_local_ip_conflicts(
         cfg,

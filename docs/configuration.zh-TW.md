@@ -184,9 +184,13 @@ virsh -c qemu:///system capabilities
 
 ### CPU 模型
 
-`cpu: host-passthrough` 讓 guest 使用宿主機 CPU 的全部功能，適合單一主機或硬體相同的多台主機。若打算在不同世代 CPU 之間即時遷移，請改用可遷移的 CPU 模型。
+`cpu: host-passthrough` 讓 guest 透過 KVM 使用宿主機 CPU 的功能，適合單一主機或硬體相同的多台主機。若打算在不同世代 CPU 之間即時遷移，請改用可遷移的 CPU 模型。
 
 Rocky Linux 9、AlmaLinux 9 與 `almalinux10-v2` 需要 x86-64-v2。標準版 `rocky10` 和 `almalinux10` 需要 x86-64-v3。為了遷移而指定 CPU 模型時，也要確認 guest 能使用所需的指令集。
+
+選用上述別名時，`create` 和 `reinstall`（含 `--dry-run`）會在下載映像檔或關閉 VM 前檢查 CPU。檢查涵蓋本機各核心共同支援的指令集、明確停用的功能，以及 libvirt 回報的指定 CPU 模型功能。原生管理的 VM 重灌時會讀取永久 domain XML。若確認不相容，指令會停止並列出缺少的功能。若無法驗證 CPU 模型（例如 libvirt 版本較舊），指令會警告並繼續，請先確認 guest 可用的指令集。
+
+`validate` 仍可離線執行。自訂 URL 或路徑的映像檔沒有已知的 CPU 需求。單獨修改 `os_variant` 不會改變映像檔或其 CPU 需求。
 
 ## 作業系統映像檔
 

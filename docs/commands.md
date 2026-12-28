@@ -124,7 +124,8 @@ sudo kvm-vm create web01.yaml --yes
 ```
 
 1. Runs the same definition and SSH key validation as `validate`, then host
-   pre-flight checks (name, network, existing artifacts, credential destination,
+   pre-flight checks ([CPU compatibility](configuration.md#cpu-model), name,
+   network, existing artifacts, credential destination,
    cached image size). Picks a MAC address when `mac: auto`. Prints the effective
    definition and asks `Create VM 'NAME'? [Y/n]`. Enter or `y`/`yes` continues;
    other answers cancel.
@@ -292,7 +293,8 @@ working.
 
 Use only one of `--os`, `--image-url` and `--image-path`.
 
-`--dry-run` checks the definition, network, SSH keys and credential path. The
+`--dry-run` checks the definition, [CPU compatibility](configuration.md#cpu-model)
+of the selected image, network, SSH keys and credential path. The
 Snapshot, checkpoint and disk dependency checks run only in a real reinstall.
 
 If a reinstall is interrupted, see
