@@ -2535,6 +2535,25 @@ def _create_args(tmp_path, monkeypatch, raw, *, dry_run=True):
     return kvm_vm.build_parser().parse_args(["create", str(definition)] + (["--dry-run"] if dry_run else ["--yes"]))
 
 
+def test_v2_default_create_accepts_home_key_in_plain_yaml(tmp_path, monkeypatch):
+    monkeypatch.setattr(kvm_vm, "local_cpu_flags", lambda: kvm_vm.X86_V2)
+    monkeypatch.setattr(kvm_vm, "HOST_CONFIG", {})
+    monkeypatch.setattr(kvm_vm, "PROVISIONING_DIR", tmp_path / "provisioning")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("SUDO_USER", raising=False)
+    (tmp_path / "test.pub").write_text("ssh-ed25519 AAAA test\n")
+    raw = _minimal_raw(storage={}, cloud_init={"ssh_authorized_keys": ["file:~/test.pub"]})
+    args = _create_args(tmp_path, monkeypatch, raw)
+    assert kvm_vm.cmd_create(args) == 0
+    cfg = kvm_vm.normalize_definition(raw)
+    policy = kvm_vm.project_provisioning(cfg, tmp_path, new_vm=True)
+    assert policy["image"]["distro"] == "almalinux10-v2"
+    assert policy["cloud_init"]["ssh_authorized_keys"] == ["file:" + str(tmp_path / "test.pub")]
+    with pytest.raises(kvm_vm.KVMError, match="before migration"):
+        kvm_vm.project_provisioning(cfg, tmp_path)
+
+
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_create_checks_effective_image_before_download(tmp_path, monkeypatch, dry_run):
     args = _create_args(tmp_path, monkeypatch, _minimal_raw(), dry_run=dry_run)

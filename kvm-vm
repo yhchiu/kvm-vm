@@ -989,7 +989,7 @@ def validate_provisioning(raw: Dict[str, Any]) -> Dict[str, Any]:
     return {"version": 1, "image": image, "network": network, "cloud_init": ci}
 
 
-def project_provisioning(cfg: Dict[str, Any], source_dir: Path) -> Dict[str, Any]:
+def project_provisioning(cfg: Dict[str, Any], source_dir: Path, *, new_vm: bool = False) -> Dict[str, Any]:
     """Project a normalized create/clone or legacy definition into v3 policy."""
     if cfg.get("version") != 1:
         raise KVMError("Unsupported legacy definition version")
@@ -1010,7 +1010,9 @@ def project_provisioning(cfg: Dict[str, Any], source_dir: Path) -> Dict[str, Any
             raise KVMError("Invalid legacy SSH keys")
         for i, key in enumerate(keys):
             if isinstance(key, str) and key.startswith("file:"):
-                if key[5:].startswith("~"):
+                # New VMs resolve keys as the current caller. A migration
+                # cannot infer which user's home the original YAML meant.
+                if not new_vm and key[5:].strip().startswith("~"):
                     raise KVMError("Legacy '~' SSH key reference requires an absolute path before migration")
                 keys[i] = "file:" + str(resolve_file_path(key[5:], source_dir).absolute())
         ci["ssh_authorized_keys"] = keys
@@ -2575,7 +2577,7 @@ def save_state(cfg: Dict[str, Any], disk: Path, source: Dict[str, Any], instance
     use_native = NATIVE_CUTOVER_ENABLED if publish_native is None else publish_native
     if use_native:
         validate_native_directories()
-        policy = project_provisioning(cfg, original_def.parent)
+        policy = project_provisioning(cfg, original_def.parent, new_vm=True)
         root = read_domain_config(name)
         native = project_native_state(name, state, cfg, root)
         verify_native_resources(name, native, read_domain_config(name, inactive=False))
@@ -3390,7 +3392,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     name = cfg["vm"]["name"]
     if NATIVE_CUTOVER_ENABLED:
         validate_native_directories()
-        project_provisioning(cfg, p.parent)
+        project_provisioning(cfg, p.parent, new_vm=True)
     if domain_exists(name):
         raise KVMError(f"Domain already exists: {name}")
     disk = VM_DIR / f"{name}.qcow2"
@@ -3512,7 +3514,7 @@ def cmd_clone(args: argparse.Namespace) -> int:
     resolve_ssh_keys(cfg["cloud_init"]["ssh_authorized_keys"], p.parent)
     if NATIVE_CUTOVER_ENABLED:
         validate_native_directories()
-        project_provisioning(cfg, p.parent)
+        project_provisioning(cfg, p.parent, new_vm=True)
 
     if not src_disk.is_file():
         raise KVMError(f"Clone currently supports regular file-backed system disks only: {src_disk}")
