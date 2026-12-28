@@ -214,9 +214,9 @@ not the YAML default. See [Full backup and restore](full-backup-restore.md).
 right choice for a single host or identical hosts. If you plan live migration
 between different CPU generations, choose a migratable CPU model instead.
 
-A guest cannot use instructions that the physical CPU lacks. Rocky Linux and
-AlmaLinux 9 need an x86-64-v2 CPU, and their version 10 images need x86-64-v3. On
-an older CPU these guests are created but do not finish booting.
+Rocky Linux 9, AlmaLinux 9 and `almalinux10-v2` require x86-64-v2. The standard
+`rocky10` and `almalinux10` images require x86-64-v3. The guest CPU must expose
+the required instructions, including when you select a CPU model for migration.
 
 ## OS images
 
@@ -234,6 +234,14 @@ an older CPU these guests are created but do not finish booting.
 | `almalinux8` | `almalinux8` | Yes |
 | `almalinux9` | `almalinux9`, `almalinux8` | Yes (x86-64-v2 host) |
 | `almalinux10` | `almalinux10`, `almalinux9` | Not yet: needs an x86-64-v3 host |
+| `almalinux10-v2` | `almalinux10`, `almalinux9` | Pending on x86-64-v2 |
+
+For AlmaLinux 10 on a v2-only host, choose `@almalinux10-v2-nat` or set
+`storage.image.distro` to `almalinux10-v2`. The [official v2 build](https://wiki.almalinux.org/cloud/Generic-cloud)
+has its own cache file. Both builds use the same libosinfo release ID
+(`almalinux10`), which must be available for a native OS change. Check any
+third-party packages for v3 requirements. AlmaLinux also provides
+[EPEL builds for v2](https://wiki.almalinux.org/release-notes/10.3).
 
 Aliases download the vendor's moving `current` or `latest` cloud image, so the
 image can change between runs. The test runs and their exact images are recorded

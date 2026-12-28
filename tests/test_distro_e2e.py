@@ -69,7 +69,7 @@ def test_distro_create_ssh(distro, tmp_path, ssh_keypair, vm_cleanup_tracker):
     release = dict(line.split("=", 1) for line in release_text.splitlines() if "=" in line)
     os_id = release["ID"].strip('"')
     version = release["VERSION_ID"].strip('"')
-    expected = re.fullmatch(r"([a-z]+)([0-9.]+)", distro)
+    expected = re.fullmatch(r"([a-z]+)([0-9.]+)(?:-v2)?", distro)
     assert os_id == expected[1]
     assert version == expected[2] or version.startswith(expected[2] + ".")
     assert E2EHelper.ssh_exec(ip, key, "sudo ss -ltnH 'sport = :22'", port=port) == ""

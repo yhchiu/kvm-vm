@@ -2030,7 +2030,8 @@ class TestCmdReinstall:
             with pytest.raises(kvm_vm.KVMError, match="has no base image configured. Please specify --os"):
                 kvm_vm.cmd_reinstall(args)
 
-    def test_dry_run_updates_os_and_keeps_other_configs(self, tmp_path, capsys):
+    @pytest.mark.parametrize("distro", ["debian13", "almalinux10-v2"])
+    def test_dry_run_updates_os_and_keeps_other_configs(self, tmp_path, capsys, distro):
         raw = {
             "version": 1,
             "vm": {
@@ -2056,9 +2057,9 @@ class TestCmdReinstall:
                 "mac": "52:54:00:aa:bb:cc",
                 "ipv4": {
                     "method": "static",
-                    "address": "192.168.1.100/24",
-                    "gateway": "192.168.1.1",
-                    "dns": ["1.1.1.1"],
+                    "address": "192.0.2.100/24",
+                    "gateway": "192.0.2.1",
+                    "dns": ["192.0.2.53"],
                 },
                 "ipv6": {"method": "disabled"},
             },
@@ -2077,7 +2078,7 @@ class TestCmdReinstall:
 
         args = MagicMock()
         args.name = "web01"
-        args.os = "debian13"
+        args.os = distro
         args.image_url = None
         args.image_path = None
         args.os_variant = None
@@ -2090,6 +2091,7 @@ class TestCmdReinstall:
              patch("kvm_vm.domain_exists", return_value=True), \
              patch("kvm_vm.load_state", return_value={"definition": str(def_file), "definition_source": str(def_file)}), \
              patch("kvm_vm.domain_state", return_value="shut off"), \
+             patch("kvm_vm.check_local_ip_conflicts", return_value=[]), \
              patch("kvm_vm.validate_network_attachment"):
             ret = kvm_vm.cmd_reinstall(args)
             assert ret == 0
@@ -2100,9 +2102,8 @@ class TestCmdReinstall:
         yaml_text = "\n".join(captured.splitlines()[1:])
         cfg = kvm_vm.yaml.safe_load(yaml_text)
 
-        # OS changed to debian13
-        assert cfg["storage"]["image"]["distro"] == "debian13"
-        assert cfg["vm"]["os_variant"] == "debian13"
+        assert cfg["storage"]["image"]["distro"] == distro
+        assert cfg["vm"]["os_variant"] == distro
 
         # All other configs unchanged!
         assert cfg["vm"]["name"] == "web01"
@@ -2113,7 +2114,7 @@ class TestCmdReinstall:
         assert cfg["network"]["mode"] == "bridge"
         assert cfg["network"]["bridge"] == "br0"
         assert cfg["network"]["ipv4"]["method"] == "static"
-        assert cfg["network"]["ipv4"]["address"] == "192.168.1.100/24"
+        assert cfg["network"]["ipv4"]["address"] == "192.0.2.100/24"
         assert cfg["cloud_init"]["user"] == "sysadmin"
         assert cfg["cloud_init"]["packages"] == ["nginx", "curl"]
         assert cfg["cloud_init"]["timezone"] == "Asia/Taipei"
@@ -2231,7 +2232,7 @@ class TestSupportedDistros:
         "debian12", "debian13",
         "ubuntu24.04", "ubuntu26.04",
         "rocky8", "rocky9", "rocky10",
-        "almalinux8", "almalinux9", "almalinux10",
+        "almalinux8", "almalinux9", "almalinux10", "almalinux10-v2",
     ])
     def test_distro_metadata_complete(self, distro):
         assert distro in kvm_vm.DISTROS
@@ -2239,11 +2240,19 @@ class TestSupportedDistros:
         assert meta["url"].startswith("https://")
         assert meta["cache"].endswith((".img", ".qcow2"))
         # Own release first; fallbacks are older releases that are aliases too.
-        assert meta["os_variants"][0] == distro
+        assert meta["os_variants"][0] == distro.partition("-")[0]
         assert all(variant in kvm_vm.DISTROS for variant in meta["os_variants"])
 
+    def test_almalinux10_v2_is_a_separate_generic_cloud_image(self):
+        meta = kvm_vm.DISTROS["almalinux10-v2"]
+        assert meta["cache"] == "AlmaLinux-10-GenericCloud-latest.x86_64_v2.qcow2"
+        assert meta["url"] == "https://repo.almalinux.org/almalinux/10/cloud/x86_64_v2/images/" + meta["cache"]
+        standard = kvm_vm.DISTROS["almalinux10"]
+        assert standard["cache"] == "AlmaLinux-10-GenericCloud-latest.x86_64.qcow2"
+        assert meta["os_variants"] == standard["os_variants"] == ["almalinux10", "almalinux9"]
+
     @pytest.mark.parametrize("distro", [
-        "debian12", "ubuntu26.04", "rocky8", "rocky10", "almalinux8", "almalinux10",
+        "debian12", "ubuntu26.04", "rocky8", "rocky10", "almalinux8", "almalinux10", "almalinux10-v2",
     ])
     def test_new_distros_normalize_definition(self, distro):
         raw = _minimal_raw(storage={"image": {"distro": distro}})
@@ -2251,7 +2260,7 @@ class TestSupportedDistros:
         assert cfg["storage"]["image"]["distro"] == distro
 
     @pytest.mark.parametrize("distro", [
-        "debian12", "ubuntu26.04", "rocky8", "rocky10", "almalinux8", "almalinux10",
+        "debian12", "ubuntu26.04", "rocky8", "rocky10", "almalinux8", "almalinux10", "almalinux10-v2",
     ])
     def test_new_distros_apply_os_override(self, distro):
         raw = _minimal_raw()
@@ -2312,6 +2321,16 @@ class TestOsVariantChoice:
         commands = osinfo_host(monkeypatch, known)
         self.define(tmp_path, _minimal_raw(storage={"image": {"distro": "rocky10"}}))
         assert installed_variant(commands) == expected
+
+    @pytest.mark.parametrize("known", [["almalinux10", "almalinux9"], ["almalinux9"]])
+    def test_v2_image_uses_almalinux_release_id(self, tmp_path, monkeypatch, known):
+        commands = osinfo_host(monkeypatch, known)
+        monkeypatch.setenv("KVM_VM_OS", "almalinux10-v2")
+        cfg = kvm_vm.normalize_definition(_minimal_raw())
+        assert cfg["storage"]["image"]["distro"] == "almalinux10-v2"
+        assert kvm_vm.rhel_family(cfg)
+        kvm_vm.define_vm(cfg, tmp_path / "disk.qcow2", tmp_path / "seed.img", no_start=True)
+        assert installed_variant(commands) == known[0]
 
     def test_fallback_is_logged(self, tmp_path, monkeypatch, caplog):
         osinfo_host(monkeypatch, ["ubuntu24.04"])

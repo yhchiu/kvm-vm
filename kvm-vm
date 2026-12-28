@@ -81,9 +81,8 @@ DEFAULT_BRIDGE = "br0"
 DEFAULT_MACHINE = "q35"
 NET_SYS_DIR = Path("/sys/class/net")
 
-# os_variants: libosinfo IDs to try in order. A host's osinfo-db can predate a
-# new release, so each alias also lists the previous release, which is tried
-# before 'generic' (for example, Debian 13's osinfo-db lacks rocky10).
+# os_variants starts with the exact libosinfo release ID. Image builds can
+# share an ID. Only new domains may fall back to older IDs or 'generic'.
 DISTROS = {
     "ubuntu24.04": {
         "url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
@@ -133,6 +132,11 @@ DISTROS = {
     "almalinux10": {
         "url": "https://repo.almalinux.org/almalinux/10/cloud/x86_64/images/AlmaLinux-10-GenericCloud-latest.x86_64.qcow2",
         "cache": "AlmaLinux-10-GenericCloud-latest.x86_64.qcow2",
+        "os_variants": ["almalinux10", "almalinux9"],
+    },
+    "almalinux10-v2": {
+        "url": "https://repo.almalinux.org/almalinux/10/cloud/x86_64_v2/images/AlmaLinux-10-GenericCloud-latest.x86_64_v2.qcow2",
+        "cache": "AlmaLinux-10-GenericCloud-latest.x86_64_v2.qcow2",
         "os_variants": ["almalinux10", "almalinux9"],
     },
 }
@@ -3752,7 +3756,7 @@ def native_os_change_plan(state: Dict[str, Any], old: Dict[str, Any], new: Dict[
     distro = image.get("distro")
     if (old["image"].get("distro") not in DISTROS or distro not in DISTROS
             or image.get("path") or image.get("url") or image.get("sha256")
-            or image.get("os_variant") not in {None, distro}):
+            or image.get("os_variant") not in {None, distro, DISTROS[distro]["os_variants"][0]}):
         raise KVMError("Native OS change requires a built-in Linux image and matching OS variant")
     os_type = root.find("./os/type")
     if (os_type is None or os_type.text != "hvm" or os_type.get("arch") != "x86_64"
@@ -3777,10 +3781,11 @@ def native_os_change_plan(state: Dict[str, Any], old: Dict[str, Any], new: Dict[
         raise KVMError("Unexpected existing libosinfo metadata")
     require_commands(["osinfo-query"])
     result = run(["osinfo-query", "os"], capture=True)
+    release = DISTROS[distro]["os_variants"][0]
     ids = [cols[-1] for line in result.stdout.splitlines() if len(cols := [c.strip() for c in line.split("|")]) > 1
-           and cols[0] == distro and cols[-1].startswith(("http://", "https://"))]
+           and cols[0] == release and cols[-1].startswith(("http://", "https://"))]
     if len(ids) != 1:
-        raise KVMError(f"Destination osinfo-db lacks an exact OS ID for {distro}")
+        raise KVMError(f"Destination osinfo-db lacks an exact OS ID for {release}")
     return ids[0]
 
 

@@ -52,7 +52,8 @@ sudo kvm-vm validate @hosting-standard
 | Rocky Linux 9 | `rocky9-nat` | `rocky9-bridge` | — |
 | Rocky Linux 10 | `rocky10-nat` | — | — |
 | AlmaLinux 9 | `almalinux9-nat` | `almalinux9-bridge` | — |
-| AlmaLinux 10 | `almalinux10-nat` | — | — |
+| AlmaLinux 10（x86-64-v3） | `almalinux10-nat` | — | — |
+| AlmaLinux 10（x86-64-v2） | `almalinux10-v2-nat` | — | — |
 
 為維持相容性，保留 `ubuntu24-web01`（Bridge／Static IP）、`debian13-dhcp`（Bridge／DHCP）及 `clone-target`（Bridge／Static IP）。`clone-target-nat` 則提供 DHCP 的 clone 目標。Clone 範本不含基礎映像檔，應使用 `validate --clone` 或 `clone`，不是 `create`。
 

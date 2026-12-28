@@ -69,13 +69,13 @@ sudo KVM_VM_E2E_SSH_TIMEOUT=600 bash tests/run_e2e.sh --distro rocky8 -v
 
 ```bash
 sudo python3 -m pytest tests/test_distro_e2e.py -v -s
-sudo KVM_VM_E2E_DISTROS=debian13,rocky9 KVM_VM_E2E_SSH_TIMEOUT=900 \
+sudo KVM_VM_E2E_DISTROS=debian13,rocky9,almalinux10-v2 KVM_VM_E2E_SSH_TIMEOUT=900 \
   python3 -m pytest tests/test_distro_e2e.py -v -s
 ```
 
 `KVM_VM_E2E_DISTROS` 選擇別名（預設：全部）。`KVM_VM_E2E_SSH_TIMEOUT` 設定等待時間（預設 600 秒）。
 
-宿主機 CPU 必須符合映像檔需求：Rocky Linux 與 AlmaLinux 9 需要 x86-64-v2，其 10 版映像檔需要 x86-64-v3。CPU 太舊造成的逾時屬於檢查失敗，不算通過。目前結果請見 [REAL_MACHINE_RESULTS.md](REAL_MACHINE_RESULTS.md)（英文）。
+Rocky Linux 9、AlmaLinux 9 與 `almalinux10-v2` 需要 x86-64-v2。標準版 `rocky10` 與 `almalinux10` 需要 x86-64-v3。僅支援 v2 的宿主機可使用上方第二個指令。目前結果請見 [REAL_MACHINE_RESULTS.md](REAL_MACHINE_RESULTS.md)（英文）。
 
 ## 快照與復原 E2E
 

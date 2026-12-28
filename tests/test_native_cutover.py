@@ -167,7 +167,9 @@ def setup_os_change(m, monkeypatch, *, fail=False):
     original = vm.run
     def run(cmd, **kw):
         if cmd[0] == 'osinfo-query':
-            return subprocess.CompletedProcess(cmd, 0, 'ubuntu24.04 | Ubuntu | 24.04 | '+full_id+'\n', '')
+            rows = (f'ubuntu24.04 | Ubuntu | 24.04 | {full_id}\n'
+                    'almalinux10 | AlmaLinux | 10 | https://os.example/almalinux/10\n')
+            return subprocess.CompletedProcess(cmd, 0, rows, '')
         if cmd[:4] == ['virsh','-c',vm.LIBVIRT_URI,'metadata']:
             m.cmds.append(cmd)
             if fail: raise vm.KVMError('injected metadata failure')
@@ -189,6 +191,25 @@ def test_native_cross_os_only_changes_policy_and_os_metadata(native, monkeypatch
     assert vm.read_provisioning('web')['image']['distro'] == 'ubuntu24.04'
     assert m.data.read_bytes() == b'customer data'
     assert not any('undefine' in c for c in m.cmds)
+
+
+def test_native_reinstall_v2_keeps_alias_and_exact_release(native, monkeypatch):
+    setup_os_change(native, monkeypatch)
+    native.args.os = 'almalinux10-v2'
+    assert vm.cmd_reinstall(native.args) == 0
+    assert vm.read_provisioning('web')['image']['distro'] == 'almalinux10-v2'
+    info = native.root.find(f'./metadata/{vm.LIBOSINFO_NS}libosinfo/{vm.LIBOSINFO_NS}os')
+    assert info.get('id') == 'https://os.example/almalinux/10'
+
+
+def test_native_reinstall_v2_rejects_previous_release(native, monkeypatch):
+    setup_os_change(native, monkeypatch)
+    native.args.os = 'almalinux10-v2'
+    row = 'almalinux9 | AlmaLinux | 9 | https://os.example/almalinux/9\n'
+    monkeypatch.setattr(vm, 'run', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, row, ''))
+    with pytest.raises(vm.KVMError, match='exact OS ID for almalinux10'):
+        vm.cmd_reinstall(native.args)
+    assert native.disk.read_bytes() == b'old system disk'
 
 
 def test_native_cross_os_metadata_failure_retains_recovery(native, monkeypatch):

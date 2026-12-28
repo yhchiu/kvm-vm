@@ -186,7 +186,7 @@ virsh -c qemu:///system capabilities
 
 `cpu: host-passthrough` 讓 guest 使用宿主機 CPU 的全部功能，適合單一主機或硬體相同的多台主機。若打算在不同世代 CPU 之間即時遷移，請改用可遷移的 CPU 模型。
 
-實體 CPU 沒有的指令，guest 也無法使用。Rocky Linux 與 AlmaLinux 9 需要 x86-64-v2 CPU，其 10 版映像檔需要 x86-64-v3。在較舊的 CPU 上，這些 guest 可以建立，但無法完成開機。
+Rocky Linux 9、AlmaLinux 9 與 `almalinux10-v2` 需要 x86-64-v2。標準版 `rocky10` 和 `almalinux10` 需要 x86-64-v3。為了遷移而指定 CPU 模型時，也要確認 guest 能使用所需的指令集。
 
 ## 作業系統映像檔
 
@@ -204,6 +204,9 @@ virsh -c qemu:///system capabilities
 | `almalinux8` | `almalinux8` | 是 |
 | `almalinux9` | `almalinux9`, `almalinux8` | 是（x86-64-v2 主機） |
 | `almalinux10` | `almalinux10`, `almalinux9` | 尚未：需要 x86-64-v3 主機 |
+| `almalinux10-v2` | `almalinux10`, `almalinux9` | 待在 x86-64-v2 主機驗證 |
+
+在僅支援 v2 的主機上使用 AlmaLinux 10，可選用 `@almalinux10-v2-nat`，或將 `storage.image.distro` 設成 `almalinux10-v2`。[官方 v2 映像檔](https://wiki.almalinux.org/cloud/Generic-cloud)有獨立的快取檔。兩種版本共用 libosinfo 的 `almalinux10` 識別碼，原生管理的 VM 重灌換系統時必須能查到此識別碼。第三方套件可能需要 v3，使用前請確認。AlmaLinux 另有提供 [v2 版 EPEL 套件](https://wiki.almalinux.org/release-notes/10.3)。
 
 別名下載的是發行版持續更新的 `current` 或 `latest` 雲端映像檔，因此每次下載的內容可能不同。實測紀錄與使用的映像檔請見 [tests/REAL_MACHINE_RESULTS.md](../tests/REAL_MACHINE_RESULTS.md)（英文）。
 

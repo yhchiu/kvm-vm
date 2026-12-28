@@ -90,16 +90,16 @@ when a case fails.
 
 ```bash
 sudo python3 -m pytest tests/test_distro_e2e.py -v -s
-sudo KVM_VM_E2E_DISTROS=debian13,rocky9 KVM_VM_E2E_SSH_TIMEOUT=900 \
+sudo KVM_VM_E2E_DISTROS=debian13,rocky9,almalinux10-v2 KVM_VM_E2E_SSH_TIMEOUT=900 \
   python3 -m pytest tests/test_distro_e2e.py -v -s
 ```
 
 `KVM_VM_E2E_DISTROS` picks aliases (default: all). `KVM_VM_E2E_SSH_TIMEOUT` sets
 the wait (default: 600 seconds).
 
-The host CPU must support what the image needs: Rocky Linux and AlmaLinux 9 need
-x86-64-v2, and their version 10 images need x86-64-v3. A timeout on a CPU that
-is too old is a failed check, not a pass. Results so far are in
+Rocky Linux 9, AlmaLinux 9 and `almalinux10-v2` need x86-64-v2.
+The standard `rocky10` and `almalinux10` images need x86-64-v3.
+Use the subset above on a v2-only host. Results so far are in
 [REAL_MACHINE_RESULTS.md](REAL_MACHINE_RESULTS.md).
 
 ## Snapshot and recovery E2E
