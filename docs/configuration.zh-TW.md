@@ -208,7 +208,7 @@ Rocky Linux 9、AlmaLinux 9 與 `almalinux10-v2` 需要 x86-64-v2。標準版 `r
 | `almalinux8` | `almalinux8` | 是 |
 | `almalinux9` | `almalinux9`, `almalinux8` | 是（x86-64-v2 主機） |
 | `almalinux10` | `almalinux10`, `almalinux9` | 尚未：需要 x86-64-v3 主機 |
-| `almalinux10-v2` | `almalinux10`, `almalinux9` | QEMU 模擬開機與 SSH 通過，待 KVM 驗證 |
+| `almalinux10-v2` | `almalinux10`, `almalinux9` | 是（x86-64-v2 KVM 主機，含重灌） |
 
 在僅支援 v2 的主機上使用 AlmaLinux 10，可選用 `@almalinux10-v2-nat`，或將 `storage.image.distro` 設成 `almalinux10-v2`。[官方 v2 映像檔](https://wiki.almalinux.org/cloud/Generic-cloud)有獨立的快取檔。兩種版本共用 libosinfo 的 `almalinux10` 識別碼，原生管理的 VM 重灌換系統時必須能查到此識別碼。第三方套件可能需要 v3，使用前請確認。AlmaLinux 另有提供 [v2 版 EPEL 套件](https://wiki.almalinux.org/release-notes/10.3)。
 

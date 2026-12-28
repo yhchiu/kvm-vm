@@ -246,7 +246,7 @@ Changing `os_variant` alone does not change the image or its CPU requirements.
 | `almalinux8` | `almalinux8` | Yes |
 | `almalinux9` | `almalinux9`, `almalinux8` | Yes (x86-64-v2 host) |
 | `almalinux10` | `almalinux10`, `almalinux9` | Not yet: needs an x86-64-v3 host |
-| `almalinux10-v2` | `almalinux10`, `almalinux9` | SSH passed under QEMU emulation. KVM pending |
+| `almalinux10-v2` | `almalinux10`, `almalinux9` | Yes (x86-64-v2 KVM host, including reinstall) |
 
 For AlmaLinux 10 on a v2-only host, choose `@almalinux10-v2-nat` or set
 `storage.image.distro` to `almalinux10-v2`. The [official v2 build](https://wiki.almalinux.org/cloud/Generic-cloud)

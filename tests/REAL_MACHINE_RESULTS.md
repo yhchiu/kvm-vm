@@ -144,5 +144,31 @@ installation disabled. Networking used restricted QEMU user networking.
 SSH key login as `admin` succeeded. The guest reported AlmaLinux 10.3,
 the expected template hostname, an active SSH daemon and cloud-init status
 `done`. The guest's glibc loader reported support for x86-64-v2 only.
-The test environment lacked `/dev/kvm`. The libvirt create and reinstall
-paths still need real KVM verification.
+The emulation environment lacked `/dev/kvm`. The following run covered KVM.
+
+## AlmaLinux 10.3 on a physical x86-64-v2 KVM host — 2026-12-29
+
+The host ran Debian 13, libvirt 11.3.0 and QEMU 10.0.13 on an Intel Xeon
+E5-2660 with VT-x. The host and guests reported x86-64-v2 support without
+v3. The official GenericCloud v2 image matched the SHA-256 digest above.
+The CLI ran from a temporary copy with separate storage, state, keys
+and provisioning directories. All guests used the default NAT network.
+
+| Test | Observed result |
+|---|---|
+| Distro matrix at `9130e1f` | `KVM_VM_E2E_DISTROS=almalinux10-v2` passed in 65 seconds. SSH worked on port 2222, port 22 had no listener, cloud-init completed and SELinux was enforcing. |
+| `@almalinux10-v2-nat` at `9130e1f` | The VM booted under KVM with q35, host-passthrough and the exact AlmaLinux 10 libosinfo ID. Explicit `reinstall --os almalinux10-v2` passed. |
+| Plain YAML at `99a9979` | The template file passed a dry run by path. Omitting its image with no OS override selected `almalinux10-v2`. Creation saved the home-relative SSH public key reference as an absolute path. Reinstall without `--os` reused the saved policy. |
+| Standard `rocky10` and `almalinux10` | Both create previews refused the missing v3 features before download. Reinstall previews with `--force` left the test guest running with its original boot ID and policy. |
+
+Both lifecycle runs verified SSH login, hostname, cloud-init completion,
+enforcing SELinux and a guest agent ping before and after reinstall. Each
+reinstall reused the cached image, preserved the domain UUID and primary
+NIC, and changed the guest boot and cloud-init instance IDs.
+
+The CPU check accepted SandyBridge, rejected Penryn and detected a masked
+SSE4.2 feature. This libvirt version lacked `domcapabilities --expand-cpu-features`,
+so the separate `host-model` check warned that it could not verify support.
+
+All three temporary domains and their files were removed. The sets of
+defined and running domain UUIDs matched the pre-test inventory.
