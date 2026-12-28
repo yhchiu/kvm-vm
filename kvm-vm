@@ -55,7 +55,7 @@ except ImportError:
     print("ERROR: PyYAML is required (Debian/Ubuntu: apt install python3-yaml; RHEL-family: dnf install python3-pyyaml)", file=sys.stderr)
     sys.exit(2)
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 NATIVE_CUTOVER_ENABLED = True
 helper = Path(__file__).resolve().with_name("kvm_vm_config.py")
 if not helper.is_file():  # Source checkout

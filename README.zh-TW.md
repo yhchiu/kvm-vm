@@ -227,6 +227,10 @@ bash tests/smoke.sh
 
 GPL-3.0，詳見 [LICENSE](LICENSE)。
 
+### v3.1.0
+
+現在可在 `/etc/kvm-vm/config.env` 設定宿主機預設值，並使用指向固定目標的符號連結作為 VM 磁碟目錄。`create` 和 `reinstall` 會檢查映像檔的 CPU 需求，並支援在 x86-64-v2 主機上使用 AlmaLinux 10。
+
 ### v3.0.0
 
 新建 VM 預設使用原生管理資料。既有 VM 保留舊格式，直到管理員明確執行遷移啟用。請一併安裝隨附工具，並在啟用前驗證備份可還原。詳見[升級與降版手冊](docs/upgrade.zh-TW.md)。

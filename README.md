@@ -272,6 +272,10 @@ See [Testing](tests/README.md) for the real-host tests.
 
 GPL-3.0. See [LICENSE](LICENSE).
 
+### v3.1.0
+
+You can now set host defaults in `/etc/kvm-vm/config.env` and use stable symlinks for VM disk directories. The `create` and `reinstall` commands check image CPU requirements and support AlmaLinux 10 on x86-64-v2 hosts.
+
 ### v3.0.0
 
 New VMs use native management records. Existing VMs keep their legacy records until explicit migration activation. Install the matching companion tools and verify a restorable backup before activation. See the [upgrade and downgrade runbook](docs/upgrade.md).

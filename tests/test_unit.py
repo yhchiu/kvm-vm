@@ -563,8 +563,12 @@ class TestParser:
         with pytest.raises(SystemExit):
             parser.parse_args(["reinstall", "myvm", "--os", "debian13", "--image-url", "https://example.com/img.qcow2"])
 
-    def test_version(self):
-        assert kvm_vm.VERSION == "3.0.0"
+    def test_version(self, capsys):
+        assert kvm_vm.VERSION == "3.1.0"
+        with pytest.raises(SystemExit) as exc:
+            kvm_vm.build_parser().parse_args(["--version"])
+        assert exc.value.code == 0
+        assert capsys.readouterr().out == f"kvm-vm {kvm_vm.VERSION}\n"
 
 
 # --- sysprep compatibility verification ---
