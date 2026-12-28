@@ -130,3 +130,19 @@ unverified because this CPU lacks x86-64-v3. This is consistent with the earlier
 `rocky9` and `almalinux9` failures coming from the host CPU rather than from kvm-vm.
 Test domains were removed by the fixtures; pytest logs and JUnit XML are on the
 host under `/root/evidence`.
+
+## AlmaLinux 10.3 on an emulated v2 CPU — 2026-12-29
+
+The official `AlmaLinux-10-GenericCloud-latest.x86_64_v2.qcow2` matched the
+vendor's SHA-256 digest
+`877de4a3c1d95784b030f5f0314cdb2e20306434bfa2f7d9eb40533e26bea5fe`.
+QEMU 10.0.13 booted a temporary overlay with TCG, the SandyBridge CPU model,
+q35, two vCPUs and 1536 MiB RAM. The seed came from kvm-vm's cloud-init
+renderer using the v2 NAT template, an ephemeral public key and guest agent
+installation disabled. Networking used restricted QEMU user networking.
+
+SSH key login as `admin` succeeded. The guest reported AlmaLinux 10.3,
+the expected template hostname, an active SSH daemon and cloud-init status
+`done`. The guest's glibc loader reported support for x86-64-v2 only.
+The test environment lacked `/dev/kvm`. The libvirt create and reinstall
+paths still need real KVM verification.

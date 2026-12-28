@@ -696,7 +696,8 @@ def normalize_cloud_policy(ci: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False, use_host_defaults: bool = True) -> Dict[str, Any]:
+def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False,
+                         use_host_defaults: bool = True, is_template: bool = False) -> Dict[str, Any]:
     version = raw.get("version", 1)
     if version != 1:
         raise KVMError(f"Unsupported definition version: {version}")
@@ -779,6 +780,12 @@ def normalize_definition(raw: Dict[str, Any], *, for_clone: bool = False, use_ho
         os_variant_val = vm.get("os_variant")
         if not for_clone and not (distro or url or local_path):
             distro = defaults.get("KVM_VM_OS")
+            # An image-less @template is a clone target. Only an explicit OS
+            # selection should turn it into a fresh installation.
+            if not distro and use_host_defaults and not is_template:
+                flags = local_cpu_flags()
+                if flags is not None and X86_V2 <= flags and not X86_V3 <= flags:
+                    distro = "almalinux10-v2"
             os_variant_val = vm.get("os_variant", distro)
 
     if not for_clone:
@@ -2803,7 +2810,7 @@ def cmd_template_show(args: argparse.Namespace) -> int:
 def load_validated_definition(p: Path, *, for_clone: bool = False,
                               is_template: bool = False) -> Dict[str, Any]:
     """Share offline definition validation between validate and create."""
-    cfg = normalize_definition(yaml_load(p), for_clone=for_clone)
+    cfg = normalize_definition(yaml_load(p), for_clone=for_clone, is_template=is_template)
     if is_template:
         prepare_template_definition(cfg, p)
     else:

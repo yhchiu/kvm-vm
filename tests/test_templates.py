@@ -145,6 +145,7 @@ def test_relative_assets_and_saved_keys(roots, tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize('file', sorted((ROOT / 'examples').glob('*.yaml')), ids=lambda p: p.name)
 def test_all_shipped_templates_validate(file, roots, monkeypatch):
+    monkeypatch.setattr(kvm, 'local_cpu_flags', lambda: kvm.X86_V2)
     local, builtin = roots
     shutil.copy2(file, builtin / file.name)
     monkeypatch.setattr(kvm, 'resolve_ssh_keys', lambda keys, directory: ['ssh-ed25519 AAAA test'])
@@ -155,6 +156,10 @@ def test_all_shipped_templates_validate(file, roots, monkeypatch):
     assert cfg['cloud_init']['maintenance']['profile'] == 'balanced'
     if not clone:
         assert cfg['storage']['image']['distro'] in kvm.DISTROS
+        if file.name == 'almalinux10-v2-nat.yaml':
+            assert cfg['storage']['image']['distro'] == 'almalinux10-v2'
+            assert cfg['network']['mode'] == 'nat'
+            assert cfg['vm']['cpu'] == 'host-passthrough'
     else:
         with pytest.raises(kvm.KVMError, match='For create'):
             kvm.load_validated_definition(path, is_template=True)

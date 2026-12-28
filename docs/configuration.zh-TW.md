@@ -20,7 +20,7 @@ VM 定義檔是描述一台 VM 的 YAML 檔。`validate`、`create`、`clone` �
 
 ## 最小定義檔
 
-只有三項是必填：VM 名稱、映像檔（`create` 需要），以及至少一把 SSH 公鑰。
+請提供 VM 名稱和至少一把 SSH 公鑰。`create` 還需要指定映像檔或採用[主機預設值](#主機設定檔)。
 
 ```yaml
 vm:
@@ -130,7 +130,7 @@ cloud_init:
 | `image.path` | | 使用本機雲端映像檔。 |
 | `image.sha256` | 無 | 選填的映像檔檢查碼，不符時指令會停止。 |
 
-`create` 必須在 `image.distro`、`image.url`、`image.path` 中恰好指定一項。`clone` 會忽略 `image`，因為來源 VM 的磁碟就是映像檔。
+套用預設值後，`create` 的 `image.distro`、`image.url`、`image.path` 中必須恰好有一項。`clone` 會忽略 `image`，因為來源 VM 的磁碟就是映像檔。
 
 每台 VM 都有一份獨立且完整的 qcow2 磁碟。更新或刪除快取的映像檔，絕不會影響既有 VM。
 
@@ -208,7 +208,7 @@ Rocky Linux 9、AlmaLinux 9 與 `almalinux10-v2` 需要 x86-64-v2。標準版 `r
 | `almalinux8` | `almalinux8` | 是 |
 | `almalinux9` | `almalinux9`, `almalinux8` | 是（x86-64-v2 主機） |
 | `almalinux10` | `almalinux10`, `almalinux9` | 尚未：需要 x86-64-v3 主機 |
-| `almalinux10-v2` | `almalinux10`, `almalinux9` | 待在 x86-64-v2 主機驗證 |
+| `almalinux10-v2` | `almalinux10`, `almalinux9` | QEMU 模擬開機與 SSH 通過，待 KVM 驗證 |
 
 在僅支援 v2 的主機上使用 AlmaLinux 10，可選用 `@almalinux10-v2-nat`，或將 `storage.image.distro` 設成 `almalinux10-v2`。[官方 v2 映像檔](https://wiki.almalinux.org/cloud/Generic-cloud)有獨立的快取檔。兩種版本共用 libosinfo 的 `almalinux10` 識別碼，原生管理的 VM 重灌換系統時必須能查到此識別碼。第三方套件可能需要 v3，使用前請確認。AlmaLinux 另有提供 [v2 版 EPEL 套件](https://wiki.almalinux.org/release-notes/10.3)。
 
@@ -327,6 +327,10 @@ cloud_init:
 - 只修改定義檔不會改變執行中的 VM。
 
 ## 主機設定檔
+
+本機支援 x86-64-v2 但不支援 v3 時，若 YAML 檔省略映像檔且未設定 `KVM_VM_OS`，`validate` 和 `create` 會預設使用 `almalinux10-v2`。程式依據 `/proc/cpuinfo` 中所有邏輯 CPU 共同支援的功能判斷。其他主機（含無法判斷 CPU 等級的主機）仍需指定映像檔。明確指定的映像檔優先，例如 `@almalinux10-nat` 仍使用標準 v3 版。
+
+未指定映像檔的 `@範本` 會保留作為複製目標，除非另行指定作業系統。若要讓這些範本也套用相同預設值，可在 `/etc/kvm-vm/config.env` 設定 `KVM_VM_OS=almalinux10-v2`，不會覆蓋 YAML 已指定的映像檔。要直接預演建立 v2 版 VM，可執行 `sudo kvm-vm create @almalinux10-v2-nat --dry-run`。
 
 管理者可建立 `/etc/kvm-vm/config.env`，為同一台宿主機的 CLI、附屬工具及安裝程式指定設定。工具每次啟動時讀取此固定路徑。檔案與上層目錄須屬於 root，且群組和其他使用者都沒有寫入權限。需要執行唯讀 CLI 的帳號也要能讀取檔案。
 

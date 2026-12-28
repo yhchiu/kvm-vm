@@ -22,8 +22,8 @@ See [VM templates](templates.md) for installed examples, lookup and customizatio
 
 ## Minimal definition
 
-Only three things are required: a VM name, an image (for `create`) and at least
-one SSH public key.
+Provide a VM name and at least one SSH public key. For `create`, choose an
+image or use a [host default](#host-configuration-file).
 
 ```yaml
 vm:
@@ -137,7 +137,8 @@ and [`clone-target.yaml`](../examples/clone-target.yaml) (target of `clone`).
 | `image.path` | | Use a local cloud image. |
 | `image.sha256` | none | Optional checksum of the image. A mismatch stops the command. |
 
-`create` needs exactly one of `image.distro`, `image.url` or `image.path`.
+After applying defaults, `create` needs exactly one of `image.distro`,
+`image.url` or `image.path`.
 `clone` ignores `image`, because the source VM's disk is the image.
 
 Every VM gets its own full qcow2 copy of the image. Refreshing or deleting a
@@ -245,7 +246,7 @@ Changing `os_variant` alone does not change the image or its CPU requirements.
 | `almalinux8` | `almalinux8` | Yes |
 | `almalinux9` | `almalinux9`, `almalinux8` | Yes (x86-64-v2 host) |
 | `almalinux10` | `almalinux10`, `almalinux9` | Not yet: needs an x86-64-v3 host |
-| `almalinux10-v2` | `almalinux10`, `almalinux9` | Pending on x86-64-v2 |
+| `almalinux10-v2` | `almalinux10`, `almalinux9` | SSH passed under QEMU emulation. KVM pending |
 
 For AlmaLinux 10 on a v2-only host, choose `@almalinux10-v2-nat` or set
 `storage.image.distro` to `almalinux10-v2`. The [official v2 build](https://wiki.almalinux.org/cloud/Generic-cloud)
@@ -413,6 +414,17 @@ How other commands treat the port:
 - Editing a definition does not change a running VM.
 
 ## Host configuration file
+
+On a local host with x86-64-v2 but without v3, `validate` and `create` default
+to `almalinux10-v2` when a YAML file omits the image and `KVM_VM_OS` is unset.
+This uses the flags common to all logical CPUs in `/proc/cpuinfo`. Other hosts,
+including those with unknown CPU capabilities, still require an image selection.
+An explicit image always wins. In particular, `@almalinux10-nat` still requests v3.
+
+Image-less `@templates` remain clone targets unless you explicitly select an OS.
+To set the default for those templates too, put `KVM_VM_OS=almalinux10-v2` in
+`/etc/kvm-vm/config.env`. This setting never replaces an image specified in YAML.
+For a ready-to-use v2 template, run `sudo kvm-vm create @almalinux10-v2-nat --dry-run`.
 
 Administrators can set host paths and VM defaults in `/etc/kvm-vm/config.env`. The CLI, companion tools and installer read this fixed location on startup. The file and its parent directory must be root-owned with group and other write access disabled. Give read access to accounts that run the read-only commands.
 

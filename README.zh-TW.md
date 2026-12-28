@@ -89,6 +89,8 @@ sudo KVM_VM_NAME=debian13-nat02 KVM_VM_VCPUS=4 KVM_VM_MEMORY=8192 KVM_VM_DISK=80
 
 第一次執行會下載 Debian 雲端映像檔，可能需要幾分鐘。
 
+若要在僅支援 x86-64-v2 的主機上使用 AlmaLinux 10，可執行 `sudo kvm-vm create @almalinux10-v2-nat --dry-run` 預演。標準版 `@almalinux10-nat` 需要 v3。詳見[主機預設值](docs/configuration.zh-TW.md#主機設定檔)。
+
 **6. 連線。** VM 開機後，cloud-init 需要一兩分鐘完成設定。
 
 ```bash

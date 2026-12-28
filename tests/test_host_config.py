@@ -43,6 +43,39 @@ def test_definition_uses_host_defaults(defaults):
                                      "gateway": "192.0.2.1", "dns": ["192.0.2.53"]}
 
 
+def test_v2_only_host_defaults_to_almalinux10_for_new_vms(defaults, monkeypatch, tmp_path):
+    del vm.HOST_CONFIG["KVM_VM_OS"]
+    monkeypatch.setattr(vm, "local_cpu_flags", lambda: vm.X86_V2 | {"avx"})
+    cfg = vm.normalize_definition(defaults)
+    assert cfg["storage"]["image"]["distro"] == cfg["vm"]["os_variant"] == "almalinux10-v2"
+    assert vm.project_provisioning(cfg, tmp_path)["image"]["distro"] == "almalinux10-v2"
+    assert vm.normalize_definition(defaults, for_clone=True)["storage"]["image"]["distro"] is None
+    with pytest.raises(vm.KVMError, match="For create"):
+        vm.normalize_definition({"vm": {"name": "saved"}, **defaults}, use_host_defaults=False)
+
+
+@pytest.mark.parametrize("flags", [None, {"cx16"}, vm.X86_V3, vm.X86_V3 | {"avx512f"}])
+def test_no_implicit_image_on_other_hosts(defaults, flags, monkeypatch):
+    del vm.HOST_CONFIG["KVM_VM_OS"]
+    monkeypatch.setattr(vm, "local_cpu_flags", lambda: flags)
+    with pytest.raises(vm.KVMError, match="For create"):
+        vm.normalize_definition(defaults)
+
+
+def test_explicit_image_wins_over_v2_default(defaults, monkeypatch):
+    monkeypatch.setattr(vm, "local_cpu_flags", lambda: pytest.fail("unexpected CPU probe"))
+    assert vm.normalize_definition(defaults)["storage"]["image"]["distro"] == "debian13"
+    vm.HOST_CONFIG.update(parse(["KVM_VM_OS=almalinux10-v2"], "config.env"))
+    assert vm.normalize_definition(defaults)["storage"]["image"]["distro"] == "almalinux10-v2"
+    del vm.HOST_CONFIG["KVM_VM_OS"]
+    for key, value in (("distro", "almalinux10"), ("url", "https://os.example/cloud.qcow2"),
+                       ("path", "/images/base.qcow2")):
+        defaults["storage"] = {"image": {key: value}}
+        assert vm.normalize_definition(defaults)["storage"]["image"][key] == value
+    monkeypatch.setenv("KVM_VM_OS", "rocky9")
+    assert vm.normalize_definition(defaults)["storage"]["image"]["distro"] == "rocky9"
+
+
 def test_yaml_and_environment_precedence(defaults, monkeypatch):
     defaults.update(vm={"name": "app", "vcpus": 2}, storage={"image": {"path": "/images/app.img"}},
                     network={"mode": "nat", "ipv4": {"method": "static", "dns": []}})

@@ -111,6 +111,10 @@ sudo KVM_VM_NAME=debian13-nat02 KVM_VM_VCPUS=4 KVM_VM_MEMORY=8192 KVM_VM_DISK=80
 
 The first run downloads the Debian cloud image, which can take a few minutes.
 
+For AlmaLinux 10 on a host limited to x86-64-v2, preview
+`sudo kvm-vm create @almalinux10-v2-nat --dry-run`. The standard
+`@almalinux10-nat` requires v3. See [host defaults](docs/configuration.md#host-configuration-file).
+
 **6. Connect.** cloud-init sets up the guest after it starts, which takes a
 minute or two.
 
